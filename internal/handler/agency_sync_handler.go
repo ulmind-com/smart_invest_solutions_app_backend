@@ -388,3 +388,85 @@ func (h *AgencySyncHandler) DeleteImportedDeposit(c *gin.Context) {
 
 	response.Success(c, "Imported deposit removed", nil)
 }
+
+// ProcessCommissionReport handles uploading and parsing an LIC Agency Commission Bill Voucher (Annexure-A).
+func (h *AgencySyncHandler) ProcessCommissionReport(c *gin.Context) {
+	claims, ok := requireAgencyAdmin(c)
+	if !ok {
+		return
+	}
+
+	fileHeader, err := c.FormFile("file")
+	if err != nil {
+		response.Error(c, http.StatusBadRequest, "PDF file is required in 'file' form field")
+		return
+	}
+
+	ext := strings.ToLower(filepath.Ext(fileHeader.Filename))
+	if ext != ".pdf" {
+		response.Error(c, http.StatusBadRequest, "Invalid file format: only PDF files (.pdf) are supported")
+		return
+	}
+
+	const maxPdfBytes = 20 << 20
+	if fileHeader.Size > maxPdfBytes {
+		response.Error(c, http.StatusBadRequest, "The PDF is larger than 20 MB — upload the commission bill exactly as downloaded from LIC")
+		return
+	}
+
+	file, err := fileHeader.Open()
+	if err != nil {
+		response.Error(c, http.StatusBadRequest, "Failed to open uploaded PDF file: "+err.Error())
+		return
+	}
+	defer file.Close()
+
+	fileBytes, err := io.ReadAll(file)
+	if err != nil {
+		response.Error(c, http.StatusInternalServerError, "Failed to read PDF file: "+err.Error())
+		return
+	}
+
+	result, err := h.agencySyncService.ProcessCommissionReport(
+		c.Request.Context(),
+		claims.Role,
+		claims.UserID.Hex(),
+		actingAgencyID(c),
+		fileBytes,
+	)
+	if err != nil {
+		response.Error(c, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	response.Success(c, "Commission report processed successfully", result)
+}
+
+// LinkRecordsToClient attaches multiple unmapped policies and/or deposits to a client from their profile.
+func (h *AgencySyncHandler) LinkRecordsToClient(c *gin.Context) {
+	claims, ok := requireAgencyAdmin(c)
+	if !ok {
+		return
+	}
+
+	var dto domain.LinkClientRecordsDTO
+	if err := c.ShouldBindJSON(&dto); err != nil {
+		response.ValidationError(c, err.Error())
+		return
+	}
+
+	result, err := h.agencySyncService.LinkRecordsToClient(
+		c.Request.Context(),
+		claims.Role,
+		claims.UserID.Hex(),
+		actingAgencyID(c),
+		c.Param("id"),
+		&dto,
+	)
+	if err != nil {
+		response.Error(c, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	response.Success(c, "Records linked to client successfully", result)
+}

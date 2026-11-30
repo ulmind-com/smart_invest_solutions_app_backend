@@ -91,6 +91,8 @@ type ImportedPolicyRepository interface {
 	// "all") and an optional case-insensitive search across policy number and assured name.
 	FindAll(ctx context.Context, agencyID, status, search string, page, limit int64) ([]*ImportedPolicyView, int64, error)
 	FindByID(ctx context.Context, id bson.ObjectID) (*ImportedPolicy, error)
+	FindByPolicyNumbers(ctx context.Context, agencyID string, policyNos []string) ([]*ImportedPolicy, error)
+	UpdateNextDueDateByPolicyNo(ctx context.Context, agencyID, policyNo string, newNextDueDate time.Time) error
 	Delete(ctx context.Context, id bson.ObjectID) error
 	// CountByStatus returns (unclaimed, linked) totals for the agency — powers the inbox summary.
 	CountByStatus(ctx context.Context, agencyID string) (unclaimed int64, linked int64, err error)

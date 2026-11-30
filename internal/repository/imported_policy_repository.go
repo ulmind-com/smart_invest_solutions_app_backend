@@ -231,6 +231,56 @@ func (r *importedPolicyRepository) FindByID(ctx context.Context, id bson.ObjectI
 	return &record, nil
 }
 
+// FindByPolicyNumbers looks up inbox records for the agency matching any of the given policy numbers.
+func (r *importedPolicyRepository) FindByPolicyNumbers(ctx context.Context, agencyID string, policyNos []string) ([]*domain.ImportedPolicy, error) {
+	if len(policyNos) == 0 {
+		return []*domain.ImportedPolicy{}, nil
+	}
+
+	filter := bson.M{
+		"agency_id": agencyID,
+		"policy_no": bson.M{"$in": policyNos},
+	}
+
+	cursor, err := r.collection.Find(ctx, filter)
+	if err != nil {
+		return nil, fmt.Errorf("failed to find imported policies by numbers: %w", err)
+	}
+	defer cursor.Close(ctx)
+
+	var records []*domain.ImportedPolicy
+	if err := cursor.All(ctx, &records); err != nil {
+		return nil, fmt.Errorf("failed to decode imported policies: %w", err)
+	}
+	if records == nil {
+		records = []*domain.ImportedPolicy{}
+	}
+	return records, nil
+}
+
+// UpdateNextDueDateByPolicyNo moves an inbox row's next due date forward if the new date is strictly greater.
+func (r *importedPolicyRepository) UpdateNextDueDateByPolicyNo(ctx context.Context, agencyID, policyNo string, newNextDueDate time.Time) error {
+	filter := bson.M{
+		"agency_id": agencyID,
+		"policy_no": policyNo,
+		"$or": bson.A{
+			bson.M{"next_due_date": bson.M{"$lt": newNextDueDate}},
+			bson.M{"next_due_date": bson.M{"$exists": false}},
+		},
+	}
+	update := bson.M{
+		"$set": bson.M{
+			"next_due_date": newNextDueDate,
+			"updated_at":    time.Now().UTC(),
+		},
+	}
+	_, err := r.collection.UpdateOne(ctx, filter, update)
+	if err != nil {
+		return fmt.Errorf("failed to update imported policy next due date: %w", err)
+	}
+	return nil
+}
+
 // Delete removes an inbox row by ID.
 func (r *importedPolicyRepository) Delete(ctx context.Context, id bson.ObjectID) error {
 	result, err := r.collection.DeleteOne(ctx, bson.M{"_id": id})

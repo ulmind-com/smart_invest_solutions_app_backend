@@ -59,6 +59,76 @@ type UnmappedPolicy struct {
 	CalculatedNextDueDate time.Time `json:"calculated_next_due_date"`
 }
 
+// CommissionParsedRecord represents one line item parsed from an LIC Agency Commission Bill (Annexure-A).
+// Columns: S.No | PH Name | PolicyNo | Pln/Tm | DueDt | Risk Date | CBO | Adj.Date | Premium | Commn.
+type CommissionParsedRecord struct {
+	SerialNo         string    `json:"serial_no"`
+	PolicyHolderName string    `json:"policy_holder_name"`
+	PolicyNo         string    `json:"policy_no"`
+	PlanCode         string    `json:"plan_code"`
+	Term             int       `json:"term"`
+	DueDate          time.Time `json:"due_date"`  // Date of the installment that was paid (DD/MM/YYYY)
+	RiskDate         time.Time `json:"risk_date"` // Date of commencement / DOC
+	CBO              string    `json:"cbo"`
+	AdjDate          time.Time `json:"adj_date"` // Date the premium was adjusted/collected
+	Premium          float64   `json:"premium"`
+	Commission       float64   `json:"commission"`
+}
+
+// CommissionReportHeader contains the metadata extracted from the top of an LIC Commission Voucher PDF.
+type CommissionReportHeader struct {
+	AgentCode          string `json:"agent_code"`
+	AgentName          string `json:"agent_name"`
+	BranchCode         string `json:"branch_code"`
+	BatchMonth         string `json:"batch_month"`
+	VoucherProcessedOn string `json:"voucher_processed_on"`
+}
+
+// CommissionSyncResultDTO summarises the processing of an LIC Commission Bill (Annexure-A).
+type CommissionSyncResultDTO struct {
+	AgentCode               string                    `json:"agent_code,omitempty"`
+	AgentName               string                    `json:"agent_name,omitempty"`
+	BranchCode              string                    `json:"branch_code,omitempty"`
+	BatchMonth              string                    `json:"batch_month,omitempty"`
+	VoucherProcessedOn      string                    `json:"voucher_processed_on,omitempty"`
+	TotalEntriesInPDF       int                       `json:"total_entries_in_pdf"`
+	DistinctPoliciesInPDF   int                       `json:"distinct_policies_in_pdf"`
+	SuccessfullyUpdatedInDB int                       `json:"successfully_updated_in_db"`
+	AlreadyCurrent          int                       `json:"already_current"`
+	UnmappedPoliciesCount   int                       `json:"unmapped_policies_count"`
+	FailedToUpdateInDB      int                       `json:"failed_to_update_in_db"`
+	UpdatedPolicies         []CommissionUpdatedPolicy `json:"updated_policies"`
+	FailedPolicies          []FailedSyncPolicy        `json:"failed_policies"`
+}
+
+// CommissionUpdatedPolicy records one policy whose next due date was moved forward by the commission sync.
+type CommissionUpdatedPolicy struct {
+	PolicyNo         string     `json:"policy_no"`
+	ClientName       string     `json:"client_name"`
+	InstallmentsPaid int        `json:"installments_paid"`
+	TotalPaidAmount  float64    `json:"total_paid_amount"`
+	PreviousDueDate  *time.Time `json:"previous_due_date,omitempty"`
+	NewNextDueDate   time.Time  `json:"new_next_due_date"`
+	PaymentMode      string     `json:"payment_mode"`
+}
+
+// LinkClientRecordsDTO defines the payload for reverse linking unlinked policies and deposits
+// to a client from their profile page.
+type LinkClientRecordsDTO struct {
+	ImportedPolicyIDs  []string `json:"imported_policy_ids"`
+	ImportedDepositIDs []string `json:"imported_deposit_ids"`
+	FamilyMemberID     string   `json:"family_member_id"`
+	NomineeName        string   `json:"nominee_name,omitempty"`
+	SumAssured         float64  `json:"sum_assured,omitempty"`
+}
+
+// LinkClientRecordsResultDTO reports the outcome of a reverse linking operation.
+type LinkClientRecordsResultDTO struct {
+	LinkedPoliciesCount int      `json:"linked_policies_count"`
+	LinkedDepositsCount int      `json:"linked_deposits_count"`
+	Errors              []string `json:"errors,omitempty"`
+}
+
 // LICParsedRecord is one fully-read row of an LIC Premium Due List, mirroring the PDF's columns:
 // PolicyNo | Name of Assured | D.o.C | Pln/Tm | Mod | FUP | Flg | InstPrem | Due | GST | TotPrem | EstCom
 type LICParsedRecord struct {
@@ -94,12 +164,19 @@ type LICDueListHeader struct {
 // agency's book rather than nowhere.
 type AgencySyncService interface {
 	ProcessLICDueList(ctx context.Context, requesterRole, requesterID, agencyID string, fileBytes []byte) (*SyncResultDTO, error)
+	// ProcessCommissionReport reads an LIC Agency Commission Bill / Adjustment Report PDF (Annexure-A),
+	// identifies paid installments, advances the next due date by the policy's payment mode,
+	// and idempotently updates database records without duplicates.
+	ProcessCommissionReport(ctx context.Context, requesterRole, requesterID, agencyID string, fileBytes []byte) (*CommissionSyncResultDTO, error)
 	// ListImportedPolicies returns the calling admin's policy inbox — every row ever read from
 	// their due lists, with live link status.
 	ListImportedPolicies(ctx context.Context, requesterRole, requesterID, agencyID, status, search string, page, limit int64) ([]*ImportedPolicyView, int64, error)
 	// LinkImportedPolicy attaches an unclaimed inbox row to a real client account, creating the
 	// Life Insurance policy record from the PDF data plus the sum assured/nominee the admin supplies.
 	LinkImportedPolicy(ctx context.Context, requesterRole, requesterID, agencyID, idStr string, dto *LinkImportedPolicyDTO) (*LifeInsurance, error)
+	// LinkRecordsToClient attaches multiple unclaimed policies and/or deposits to a real client account
+	// in a single reverse-linking operation from the client's profile.
+	LinkRecordsToClient(ctx context.Context, requesterRole, requesterID, agencyID, clientID string, dto *LinkClientRecordsDTO) (*LinkClientRecordsResultDTO, error)
 	// DeleteImportedPolicy removes an inbox row (e.g. the wrong file was uploaded). Only rows that
 	// are not linked to a client policy can be removed.
 	DeleteImportedPolicy(ctx context.Context, requesterRole, requesterID, agencyID, idStr string) error
@@ -165,6 +242,7 @@ type UnmappedDeposit struct {
 // AgencySyncKind names the report an admin is uploading. The app asks for it up front so a health
 // or motor statement is never silently fed to the LIC parser and reported as "nothing found".
 const (
-	AgencySyncKindLife     = "life"
-	AgencySyncKindDeposits = "deposits"
+	AgencySyncKindLife       = "life"
+	AgencySyncKindDeposits   = "deposits"
+	AgencySyncKindCommission = "commission"
 )

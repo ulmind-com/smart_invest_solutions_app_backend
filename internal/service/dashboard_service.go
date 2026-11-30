@@ -21,6 +21,15 @@ type dashboardService struct {
 	generalInsuranceRepo domain.GeneralInsuranceRepository
 	fixedDepositRepo     domain.FixedDepositRepository
 	accessRequestRepo    domain.AccessRequestRepository
+	importedPolicyRepo   domain.ImportedPolicyRepository
+	importedDepositRepo  domain.ImportedDepositRepository
+}
+
+// SetImportedRepos wires the imported-policy and imported-deposit repositories so unmapped inbox rows
+// are counted toward overall agency record stats on the admin dashboard.
+func (s *dashboardService) SetImportedRepos(importedPolicyRepo domain.ImportedPolicyRepository, importedDepositRepo domain.ImportedDepositRepository) {
+	s.importedPolicyRepo = importedPolicyRepo
+	s.importedDepositRepo = importedDepositRepo
 }
 
 // NewDashboardService creates a new instance of DashboardService. AccessRequestRepository is
@@ -127,6 +136,8 @@ func (s *dashboardService) GetAdminDashboard(ctx context.Context, requesterRole,
 		healthMapped, healthUnmapped int64
 		generalTotal                 int64
 		fdMapped, fdUnmapped         int64
+		unclaimedPolicies            int64
+		unclaimedDeposits            int64
 	)
 
 	mappedFilter, unmappedFilter := true, false
@@ -207,6 +218,26 @@ func (s *dashboardService) GetAdminDashboard(ctx context.Context, requesterRole,
 		fdUnmapped = total
 		return err
 	})
+	if s.importedPolicyRepo != nil {
+		g.Go(func() error {
+			if scopedButUnresolved {
+				return nil
+			}
+			unclaimed, _, err := s.importedPolicyRepo.CountByStatus(gctx, agencyFilter)
+			unclaimedPolicies = unclaimed
+			return err
+		})
+	}
+	if s.importedDepositRepo != nil {
+		g.Go(func() error {
+			if scopedButUnresolved {
+				return nil
+			}
+			unclaimed, _, err := s.importedDepositRepo.CountByStatus(gctx, agencyFilter)
+			unclaimedDeposits = unclaimed
+			return err
+		})
+	}
 
 	if err := g.Wait(); err != nil {
 		return nil, fmt.Errorf("failed to load admin dashboard data: %w", err)
@@ -217,7 +248,7 @@ func (s *dashboardService) GetAdminDashboard(ctx context.Context, requesterRole,
 		PendingAccessRequests: pendingRequests,
 		PolicyStats: domain.PolicyStats{
 			Mapped:        lifeMapped + healthMapped + fdMapped,
-			Unmapped:      lifeUnmapped + healthUnmapped + fdUnmapped,
+			Unmapped:      lifeUnmapped + healthUnmapped + fdUnmapped + unclaimedPolicies + unclaimedDeposits,
 			MotorPolicies: generalTotal,
 		},
 	}, nil

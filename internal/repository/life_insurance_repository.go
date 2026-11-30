@@ -567,3 +567,106 @@ func (r *lifeInsuranceRepository) AdvanceNextDueDate(ctx context.Context, id bso
 	}
 	return &updated, nil
 }
+
+// FindByPolicyNumbers looks up policies owned by clients of this agency matching any of the given policy numbers.
+func (r *lifeInsuranceRepository) FindByPolicyNumbers(ctx context.Context, policyNos []string, agencyID string) ([]*domain.LifeInsurance, error) {
+	if len(policyNos) == 0 {
+		return []*domain.LifeInsurance{}, nil
+	}
+
+	agencyUserIDs, unrestricted, err := r.agencyUserIDs(ctx, agencyID)
+	if err != nil {
+		return nil, err
+	}
+	if !unrestricted && len(agencyUserIDs) == 0 {
+		return []*domain.LifeInsurance{}, nil
+	}
+
+	filter := bson.M{"policy_details.policy_no": bson.M{"$in": policyNos}}
+	if !unrestricted {
+		filter["user_id"] = bson.M{"$in": agencyUserIDs}
+	}
+
+	cursor, err := r.collection.Find(ctx, filter)
+	if err != nil {
+		return nil, fmt.Errorf("failed to find policies by policy numbers: %w", err)
+	}
+	defer cursor.Close(ctx)
+
+	var policies []*domain.LifeInsurance
+	if err := cursor.All(ctx, &policies); err != nil {
+		return nil, fmt.Errorf("failed to decode policies: %w", err)
+	}
+	return policies, nil
+}
+
+// BulkUpdateFromCommission advances next_due_date idempotently and updates installment premium
+// from an LIC Commission Bill (Annexure-A). agencyID restricts writes strictly to that agency's clients.
+func (r *lifeInsuranceRepository) BulkUpdateFromCommission(ctx context.Context, updates []domain.CommissionPolicyUpdate, agencyID string) (int64, []domain.FailedSyncPolicy, error) {
+	if len(updates) == 0 {
+		return 0, nil, nil
+	}
+
+	agencyUserIDs, unrestricted, err := r.agencyUserIDs(ctx, agencyID)
+	if err != nil {
+		return 0, nil, err
+	}
+	if !unrestricted && len(agencyUserIDs) == 0 {
+		failed := make([]domain.FailedSyncPolicy, len(updates))
+		for i, u := range updates {
+			failed[i] = domain.FailedSyncPolicy{PolicyNo: u.PolicyNo, Reason: "no client found under your agency"}
+		}
+		return 0, failed, nil
+	}
+
+	var models []mongo.WriteModel
+	now := time.Now().UTC()
+
+	for _, u := range updates {
+		updateFields := bson.M{
+			"premium_details.next_due_date": u.NewNextDueDate,
+			"updated_at":                   now,
+		}
+		if u.Premium > 0 {
+			updateFields["premium_details.installment_premium"] = u.Premium
+		}
+
+		// Strictly advance next_due_date: only update if the existing next_due_date is strictly less than the calculated new next due date.
+		filter := bson.M{
+			"policy_details.policy_no": u.PolicyNo,
+			"$or": bson.A{
+				bson.M{"premium_details.next_due_date": bson.M{"$lt": u.NewNextDueDate}},
+				bson.M{"premium_details.next_due_date": bson.M{"$exists": false}},
+			},
+		}
+		if !unrestricted {
+			filter["user_id"] = bson.M{"$in": agencyUserIDs}
+		}
+
+		model := mongo.NewUpdateOneModel().
+			SetFilter(filter).
+			SetUpdate(bson.M{"$set": updateFields})
+
+		models = append(models, model)
+	}
+
+	opts := options.BulkWrite().SetOrdered(false)
+	result, err := r.collection.BulkWrite(ctx, models, opts)
+	if err != nil {
+		var bulkErr mongo.BulkWriteException
+		if errors.As(err, &bulkErr) {
+			failed := make([]domain.FailedSyncPolicy, 0, len(bulkErr.WriteErrors))
+			for _, we := range bulkErr.WriteErrors {
+				policyNo := "unknown"
+				if we.Index >= 0 && we.Index < len(updates) {
+					policyNo = updates[we.Index].PolicyNo
+				}
+				failed = append(failed, domain.FailedSyncPolicy{PolicyNo: policyNo, Reason: we.Message})
+			}
+			return result.ModifiedCount, failed, nil
+		}
+		return 0, nil, fmt.Errorf("failed to bulk update policies from commission: %w", err)
+	}
+
+	return result.ModifiedCount, nil, nil
+}

@@ -39,6 +39,8 @@ func TestSetupRegistersRoutesWithoutConflicts(t *testing.T) {
 		"GET /api/v1/referrals/all":                      false,
 		"GET /api/v1/referrals/summary":                  false,
 		"POST /api/v1/agency/sync/postal-report":         false,
+		"POST /api/v1/agency/sync/commission-report":     false,
+		"POST /api/v1/agency/clients/:id/link-records":    false,
 		"GET /api/v1/agency/imported-deposits":           false,
 		"POST /api/v1/agency/imported-deposits/:id/link": false,
 		"GET /api/v1/users/me/advisor":                   false,

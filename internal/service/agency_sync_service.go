@@ -217,6 +217,248 @@ func (s *agencySyncService) ProcessLICDueList(ctx context.Context, requesterRole
 	return result, nil
 }
 
+// ProcessCommissionReport parses an LIC Agency Commission Bill / Adjustment Report PDF (Annexure-A),
+// aggregates all paid installments per policy, advances next due dates according to policy payment mode,
+// and idempotently updates database records without duplicates.
+func (s *agencySyncService) ProcessCommissionReport(ctx context.Context, requesterRole, requesterID, agencyID string, fileBytes []byte) (*domain.CommissionSyncResultDTO, error) {
+	if len(fileBytes) == 0 {
+		return nil, fmt.Errorf("uploaded file is empty")
+	}
+
+	agencyID, err := s.resolveSyncAgency(ctx, requesterRole, requesterID, agencyID)
+	if err != nil {
+		return nil, err
+	}
+
+	rawText, err := extractTextFromPDF(fileBytes)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(rawText) == "" {
+		return nil, fmt.Errorf("unable to read text from PDF file (contains no selectable text or is a scanned image)")
+	}
+
+	header, parsedRecords, _ := parseCommissionReport(rawText)
+
+	result := &domain.CommissionSyncResultDTO{
+		AgentCode:               header.AgentCode,
+		AgentName:               header.AgentName,
+		BranchCode:              header.BranchCode,
+		BatchMonth:              header.BatchMonth,
+		VoucherProcessedOn:      header.VoucherProcessedOn,
+		TotalEntriesInPDF:       len(parsedRecords),
+		UpdatedPolicies:         []domain.CommissionUpdatedPolicy{},
+		FailedPolicies:          []domain.FailedSyncPolicy{},
+	}
+
+	if len(parsedRecords) == 0 {
+		return result, nil
+	}
+
+	// Group parsed records by PolicyNo (a single policy can have multiple installments paid in one voucher)
+	type policyGroup struct {
+		policyNo         string
+		clientName       string
+		installmentsPaid int
+		totalPremiumPaid float64
+		latestPaidDue    time.Time
+		latestAdjDate    time.Time
+	}
+
+	groups := make(map[string]*policyGroup)
+	policyOrder := make([]string, 0)
+
+	for _, rec := range parsedRecords {
+		g, exists := groups[rec.PolicyNo]
+		if !exists {
+			g = &policyGroup{
+				policyNo:      rec.PolicyNo,
+				clientName:    rec.PolicyHolderName,
+				latestPaidDue: rec.DueDate,
+				latestAdjDate: rec.AdjDate,
+			}
+			groups[rec.PolicyNo] = g
+			policyOrder = append(policyOrder, rec.PolicyNo)
+		}
+		g.installmentsPaid++
+		g.totalPremiumPaid = utils.RoundCurrency(g.totalPremiumPaid + rec.Premium)
+		if rec.DueDate.After(g.latestPaidDue) {
+			g.latestPaidDue = rec.DueDate
+		}
+		if rec.AdjDate.After(g.latestAdjDate) {
+			g.latestAdjDate = rec.AdjDate
+		}
+	}
+
+	result.DistinctPoliciesInPDF = len(groups)
+
+	// Fetch matching policies in database belonging to this agency
+	existingPolicies, err := s.lifeInsuranceRepo.FindByPolicyNumbers(ctx, policyOrder, agencyID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query existing policies: %w", err)
+	}
+	existingMap := make(map[string]*domain.LifeInsurance, len(existingPolicies))
+	for _, p := range existingPolicies {
+		existingMap[p.PolicyDetails.PolicyNo] = p
+	}
+
+	// Fetch matching inbox policies to get mode or update inbox
+	inboxPolicies, _ := s.importedPolicyRepo.FindByPolicyNumbers(ctx, agencyID, policyOrder)
+	inboxMap := make(map[string]*domain.ImportedPolicy, len(inboxPolicies))
+	for _, ip := range inboxPolicies {
+		inboxMap[ip.PolicyNo] = ip
+	}
+
+	var updates []domain.CommissionPolicyUpdate
+	var candidateUpdatedPolicies []domain.CommissionUpdatedPolicy
+
+	for _, policyNo := range policyOrder {
+		g := groups[policyNo]
+		existing, isRegistered := existingMap[policyNo]
+
+		if isRegistered {
+			mode := existing.PremiumDetails.PaymentMode
+			if mode == "" {
+				if ip, ok := inboxMap[policyNo]; ok && ip.Mode != "" {
+					mode = linkedPaymentMode(ip.Mode)
+				} else {
+					mode = domain.PaymentModeQuarterly
+				}
+			}
+
+			// Advance from the latest paid installment date by the payment mode
+			candidateNextDue := AdvanceDueDateByMode(g.latestPaidDue, mode)
+
+			// Idempotency: only advance if candidateNextDue is strictly newer than the database next_due_date
+			if !existing.PremiumDetails.NextDueDate.IsZero() &&
+				(existing.PremiumDetails.NextDueDate.After(candidateNextDue) || existing.PremiumDetails.NextDueDate.Equal(candidateNextDue)) {
+				result.AlreadyCurrent++
+				continue
+			}
+
+			prevDue := existing.PremiumDetails.NextDueDate
+			avgPremium := utils.RoundCurrency(g.totalPremiumPaid / float64(g.installmentsPaid))
+			updates = append(updates, domain.CommissionPolicyUpdate{
+				PolicyNo:       policyNo,
+				NewNextDueDate: candidateNextDue,
+				Premium:        avgPremium,
+			})
+			candidateUpdatedPolicies = append(candidateUpdatedPolicies, domain.CommissionUpdatedPolicy{
+				PolicyNo:         policyNo,
+				ClientName:       g.clientName,
+				InstallmentsPaid: g.installmentsPaid,
+				TotalPaidAmount:  g.totalPremiumPaid,
+				PreviousDueDate:  &prevDue,
+				NewNextDueDate:   candidateNextDue,
+				PaymentMode:      mode,
+			})
+		} else {
+			// Unmapped policy: not registered under a client yet
+			result.UnmappedPoliciesCount++
+			if ip, ok := inboxMap[policyNo]; ok {
+				mode := linkedPaymentMode(ip.Mode)
+				candidateNextDue := AdvanceDueDateByMode(g.latestPaidDue, mode)
+				_ = s.importedPolicyRepo.UpdateNextDueDateByPolicyNo(ctx, agencyID, policyNo, candidateNextDue)
+			}
+		}
+	}
+
+	if len(updates) > 0 {
+		modifiedCount, failedList, err := s.lifeInsuranceRepo.BulkUpdateFromCommission(ctx, updates, agencyID)
+		if err != nil {
+			return nil, fmt.Errorf("failed to bulk update policies: %w", err)
+		}
+		result.SuccessfullyUpdatedInDB = int(modifiedCount)
+		if len(failedList) > 0 {
+			result.FailedPolicies = failedList
+			result.FailedToUpdateInDB = len(failedList)
+		}
+
+		// Keep candidate updated policies that did not fail
+		failedSet := make(map[string]bool)
+		for _, f := range failedList {
+			failedSet[f.PolicyNo] = true
+		}
+		for _, cup := range candidateUpdatedPolicies {
+			if !failedSet[cup.PolicyNo] {
+				result.UpdatedPolicies = append(result.UpdatedPolicies, cup)
+			}
+		}
+
+		// If fewer were modified than attempted and not failed, the difference was already current in DB
+		alreadyCurrentDB := len(updates) - result.SuccessfullyUpdatedInDB - result.FailedToUpdateInDB
+		if alreadyCurrentDB > 0 {
+			result.AlreadyCurrent += alreadyCurrentDB
+		}
+	}
+
+	return result, nil
+}
+
+// LinkRecordsToClient attaches multiple unmapped policies and/or deposits to a client account in a single operation.
+func (s *agencySyncService) LinkRecordsToClient(ctx context.Context, requesterRole, requesterID, agencyID, clientID string, dto *domain.LinkClientRecordsDTO) (*domain.LinkClientRecordsResultDTO, error) {
+	if dto == nil {
+		return nil, fmt.Errorf("missing request payload")
+	}
+
+	agencyID, err := s.resolveSyncAgency(ctx, requesterRole, requesterID, agencyID)
+	if err != nil {
+		return nil, err
+	}
+
+	clientObjID, err := bson.ObjectIDFromHex(clientID)
+	if err != nil {
+		return nil, fmt.Errorf("invalid client ID: %w", err)
+	}
+
+	client, err := s.userRepo.FindByID(ctx, clientObjID)
+	if err != nil || client == nil {
+		return nil, fmt.Errorf("client account not found")
+	}
+
+	// Verify agency boundary
+	if requesterRole == domain.RoleAdmin && client.AgencyID != agencyID {
+		return nil, fmt.Errorf("this client belongs to another agency")
+	}
+
+	result := &domain.LinkClientRecordsResultDTO{
+		Errors: []string{},
+	}
+
+	// Link life policies
+	for _, policyIDStr := range dto.ImportedPolicyIDs {
+		linkDTO := &domain.LinkImportedPolicyDTO{
+			UserID:         clientID,
+			FamilyMemberID: dto.FamilyMemberID,
+			NomineeName:    dto.NomineeName,
+			SumAssured:     dto.SumAssured,
+		}
+		_, err := s.LinkImportedPolicy(ctx, requesterRole, requesterID, agencyID, policyIDStr, linkDTO)
+		if err != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("policy %s: %s", policyIDStr, err.Error()))
+		} else {
+			result.LinkedPoliciesCount++
+		}
+	}
+
+	// Link deposits
+	for _, depositIDStr := range dto.ImportedDepositIDs {
+		linkDTO := &domain.LinkImportedDepositDTO{
+			UserID:         clientID,
+			FamilyMemberID: dto.FamilyMemberID,
+			NomineeName:    dto.NomineeName,
+		}
+		_, err := s.LinkImportedDeposit(ctx, requesterRole, requesterID, agencyID, depositIDStr, linkDTO)
+		if err != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("deposit %s: %s", depositIDStr, err.Error()))
+		} else {
+			result.LinkedDepositsCount++
+		}
+	}
+
+	return result, nil
+}
+
 // ListImportedPolicies returns the calling admin's policy inbox with live link status.
 func (s *agencySyncService) ListImportedPolicies(ctx context.Context, requesterRole, requesterID, agencyID, status, search string, page, limit int64) ([]*domain.ImportedPolicyView, int64, error) {
 	agencyID, err := s.resolveSyncAgency(ctx, requesterRole, requesterID, agencyID)
@@ -501,6 +743,13 @@ var (
 	licBranchRegex    = regexp.MustCompile(`(?i)Branch\s*Code\s*:?\s*(\d{1,6})`)
 	licDueMonthRegex  = regexp.MustCompile(`(?i)(?:Due\s*(?:Month)?\s*[: \-]?\s*|For\s+)(\d{1,2}[/-]\d{4})`)
 	licWhitespace     = regexp.MustCompile(`\s+`)
+
+	commissionAgentCodeRegex = regexp.MustCompile(`(?i)Agent\s*Code\s*:?\s*([A-Za-z0-9]+)`)
+	commissionAgentNameRegex = regexp.MustCompile(`(?i)Agent\s*Name\s*:?\s*([A-Z][A-Za-z .]*?)\s+(?:PO|PS|Pin|Agent|Branch|Pin\s*Code)`)
+	commissionBranchRegex    = regexp.MustCompile(`(?i)Branch\s*Code\s*:?\s*(\d{1,6})`)
+	commissionBatchRegex     = regexp.MustCompile(`(?i)Batch\s*:?\s*([0-9a-zA-Z\s]+of\s+\d{1,2}/\d{4})`)
+	commissionProcessedRegex = regexp.MustCompile(`(?i)Commission\s*Bill\s*Voucher\s*Processed\s*on\s*(\d{2}/\d{2}/\d{4})`)
+	commissionRowRegex       = regexp.MustCompile(`(?i)(?:^|\s)(\d+)\s+([A-Z][A-Z\s.,'()\-]*?)\s+(\d{9})\s+(\d{1,4}[-/]\d{1,3})\s+(\d{2}/\d{2}/\d{4})\s+(\d{2}/\d{2}/\d{4})\s+([A-Za-z0-9]+)\s+(\d{2}/\d{2}/\d{4})\s+([0-9,]+(?:\.\d{1,2})?)\s+([0-9,]+(?:\.\d{1,2})?)`)
 )
 
 // parseLICDueList extracts the report header and every readable policy row from the PDF's text.
@@ -706,4 +955,133 @@ func EstimateLICSumAssured(installmentPremium float64, mode string, term int) fl
 		rounded = 50000.0
 	}
 	return rounded
+}
+
+// AdvanceDueDateByMode advances a paid due date forward by the policy's payment mode.
+// Handles leap years and variable month lengths safely without overflowing to subsequent months.
+func AdvanceDueDateByMode(baseDate time.Time, mode string) time.Time {
+	months := 3 // default quarterly
+	switch normalizeMode(mode) {
+	case domain.PaymentModeMonthly:
+		months = 1
+	case domain.PaymentModeQuarterly:
+		months = 3
+	case domain.PaymentModeHalfYearly:
+		months = 6
+	case domain.PaymentModeYearly:
+		months = 12
+	}
+
+	year := baseDate.Year()
+	targetMonth := int(baseDate.Month()) + months
+	for targetMonth > 12 {
+		year++
+		targetMonth -= 12
+	}
+
+	origDay := baseDate.Day()
+	firstOfNext := time.Date(year, time.Month(targetMonth+1), 1, 0, 0, 0, 0, time.UTC)
+	lastDayOfMonth := firstOfNext.AddDate(0, 0, -1).Day()
+
+	targetDay := origDay
+	if targetDay > lastDayOfMonth {
+		targetDay = lastDayOfMonth
+	}
+	if targetDay < 1 {
+		targetDay = 1
+	}
+
+	return time.Date(year, time.Month(targetMonth), targetDay, 0, 0, 0, 0, time.UTC)
+}
+
+// parseCommissionReport extracts metadata and table rows from an LIC Commission Voucher (Annexure-A).
+func parseCommissionReport(rawText string) (domain.CommissionReportHeader, []domain.CommissionParsedRecord, []string) {
+	normalized := strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ", "\t", " ", "|", " ").Replace(rawText)
+	normalized = licWhitespace.ReplaceAllString(normalized, " ")
+
+	header := domain.CommissionReportHeader{}
+	if m := commissionAgentCodeRegex.FindStringSubmatch(normalized); len(m) > 1 {
+		header.AgentCode = strings.ToUpper(strings.TrimSpace(m[1]))
+	}
+	if m := commissionAgentNameRegex.FindStringSubmatch(normalized); len(m) > 1 {
+		header.AgentName = strings.TrimSpace(m[1])
+	}
+	if m := commissionBranchRegex.FindStringSubmatch(normalized); len(m) > 1 {
+		header.BranchCode = strings.TrimSpace(m[1])
+	}
+	if m := commissionBatchRegex.FindStringSubmatch(normalized); len(m) > 1 {
+		header.BatchMonth = strings.TrimSpace(m[1])
+	}
+	if m := commissionProcessedRegex.FindStringSubmatch(normalized); len(m) > 1 {
+		header.VoucherProcessedOn = strings.TrimSpace(m[1])
+	}
+
+	var records []domain.CommissionParsedRecord
+	seenRows := make(map[string]bool)
+	parsedPolicyNos := make(map[string]bool)
+
+	for _, m := range commissionRowRegex.FindAllStringSubmatch(normalized, -1) {
+		sNo := m[1]
+		phName := cleanName(m[2])
+		policyNo := m[3]
+		plnTm := m[4]
+		dueDtStr := m[5]
+		riskDtStr := m[6]
+		cbo := m[7]
+		adjDtStr := m[8]
+		premStr := strings.ReplaceAll(m[9], ",", "")
+		commStr := strings.ReplaceAll(m[10], ",", "")
+
+		// Unique key to prevent double counting if text is duplicated across pages
+		dedupKey := fmt.Sprintf("%s_%s_%s_%s", policyNo, dueDtStr, adjDtStr, premStr)
+		if seenRows[dedupKey] {
+			continue
+		}
+		seenRows[dedupKey] = true
+		parsedPolicyNos[policyNo] = true
+
+		var planCode string
+		var term int
+		if parts := strings.Split(plnTm, "-"); len(parts) == 2 {
+			planCode = parts[0]
+			term, _ = strconv.Atoi(parts[1])
+		} else if parts := strings.Split(plnTm, "/"); len(parts) == 2 {
+			planCode = parts[0]
+			term, _ = strconv.Atoi(parts[1])
+		} else {
+			planCode = plnTm
+		}
+
+		dueDt, _ := time.Parse("02/01/2006", dueDtStr)
+		riskDt, _ := time.Parse("02/01/2006", riskDtStr)
+		adjDt, _ := time.Parse("02/01/2006", adjDtStr)
+		prem, _ := strconv.ParseFloat(premStr, 64)
+		comm, _ := strconv.ParseFloat(commStr, 64)
+
+		records = append(records, domain.CommissionParsedRecord{
+			SerialNo:         sNo,
+			PolicyHolderName: phName,
+			PolicyNo:         policyNo,
+			PlanCode:         planCode,
+			Term:             term,
+			DueDate:          dueDt.UTC(),
+			RiskDate:         riskDt.UTC(),
+			CBO:              cbo,
+			AdjDate:          adjDt.UTC(),
+			Premium:          utils.RoundCurrency(prem),
+			Commission:       utils.RoundCurrency(comm),
+		})
+	}
+
+	// Unparsed policy numbers
+	var unparsed []string
+	seenUnparsed := make(map[string]bool)
+	for _, policyNo := range licPolicyNoRegex.FindAllString(normalized, -1) {
+		if !parsedPolicyNos[policyNo] && !seenUnparsed[policyNo] {
+			seenUnparsed[policyNo] = true
+			unparsed = append(unparsed, policyNo)
+		}
+	}
+
+	return header, records, unparsed
 }

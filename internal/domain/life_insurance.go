@@ -144,6 +144,13 @@ type LifeInsuranceListResponse struct {
 	Data  []*LifeInsurance `json:"data"`
 }
 
+// CommissionPolicyUpdate represents an update payload for a policy whose premium was paid.
+type CommissionPolicyUpdate struct {
+	PolicyNo       string    `json:"policy_no"`
+	NewNextDueDate time.Time `json:"new_next_due_date"`
+	Premium        float64   `json:"premium"`
+}
+
 // LifeInsuranceRepository defines database operations for life insurance policies.
 type LifeInsuranceRepository interface {
 	Create(ctx context.Context, policy *LifeInsurance) (*LifeInsurance, error)
@@ -162,6 +169,11 @@ type LifeInsuranceRepository interface {
 	// issues). agencyID, when non-empty, restricts every write to that agency's own clients'
 	// policies.
 	BulkUpdateFromSync(ctx context.Context, records []LICParsedRecord, agencyID string) (modifiedCount int64, failedPolicies []FailedSyncPolicy, err error)
+	// BulkUpdateFromCommission advances next_due_date idempotently and updates installment premium
+	// from an LIC Commission Bill (Annexure-A). agencyID restricts writes strictly to that agency's clients.
+	BulkUpdateFromCommission(ctx context.Context, updates []CommissionPolicyUpdate, agencyID string) (modifiedCount int64, failedPolicies []FailedSyncPolicy, err error)
+	// FindByPolicyNumbers looks up policies owned by clients of this agency matching any of the given policy numbers.
+	FindByPolicyNumbers(ctx context.Context, policyNos []string, agencyID string) ([]*LifeInsurance, error)
 	// agencyID, when non-empty, restricts the check to that agency's own clients' policies.
 	GetExistingPolicyNumbers(ctx context.Context, policyNos []string, agencyID string) (map[string]bool, error)
 	// ReassignOwner moves every policy owned by fromUserID to toUserID — used by

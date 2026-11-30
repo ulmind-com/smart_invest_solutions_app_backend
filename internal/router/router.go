@@ -135,6 +135,16 @@ func Setup(db *database.MongoDB, cfg *config.Config) *gin.Engine {
 	productAccessService := service.NewClientProductAccessService(productAccessRepo, userRepo, productRepo)
 	productService := service.NewProductService(productRepo, storageSvc, productAccessService, productAccessRepo)
 	dashboardService := service.NewDashboardService(userRepo, familyMemberRepo, lifeInsuranceRepo, healthInsuranceRepo, generalInsuranceRepo, fixedDepositRepo, accessReqRepo)
+	if setter, ok := dashboardService.(interface {
+		SetImportedRepos(domain.ImportedPolicyRepository, domain.ImportedDepositRepository)
+	}); ok {
+		setter.SetImportedRepos(importedPolicyRepo, importedDepositRepo)
+	}
+	if setter, ok := dashboardService.(interface {
+		SetImportedRepos(domain.ImportedPolicyRepository, domain.ImportedDepositRepository)
+	}); ok {
+		setter.SetImportedRepos(importedPolicyRepo, importedDepositRepo)
+	}
 	reportService := service.NewReportService(userRepo, familyMemberRepo, lifeInsuranceRepo, healthInsuranceRepo, generalInsuranceRepo, fixedDepositRepo)
 	agencySyncService := service.NewAgencySyncService(lifeInsuranceRepo, importedPolicyRepo, fixedDepositRepo, importedDepositRepo, familyMemberRepo, userRepo)
 	if setter, ok := agencySyncService.(interface{ SetEmailService(email.EmailService) }); ok {
@@ -494,6 +504,8 @@ func Setup(db *database.MongoDB, cfg *config.Config) *gin.Engine {
 			agency.Use(middleware.RequireRole("admin"))
 
 			agency.POST("/sync/lic-due-list", agencySyncHandler.ProcessLICDueList)
+			agency.POST("/sync/commission-report", agencySyncHandler.ProcessCommissionReport)
+			agency.POST("/clients/:id/link-records", agencySyncHandler.LinkRecordsToClient)
 
 			// Policy inbox — every row imported from a due list, and the action that attaches one
 			// to a client account. Both roles reach these: an admin works their own book, a super
