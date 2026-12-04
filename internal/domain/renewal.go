@@ -55,7 +55,8 @@ type RenewalRow struct {
 
 	// Amount is the premium instalment, or the maturity value for a deposit. Zero for motor, which
 	// carries no premium on this platform.
-	Amount float64 `json:"amount"`
+	Amount      float64 `json:"amount"`
+	PaymentMode string  `json:"payment_mode,omitempty"`
 	// Label says what the date means for this kind, e.g. "Premium due" or "Policy expires".
 	Label   string    `json:"label"`
 	DueDate time.Time `json:"due_date"`
@@ -108,6 +109,14 @@ type RenewalQuery struct {
 	Kind string
 	// Window is one of the RenewalWindow constants; "" means RenewalWindowAll.
 	Window string
+	// Status narrows within a window: "overdue", "upcoming", or "" for default window behaviour.
+	Status string
+	// ManagedBy narrows to "agency" or "client", or "" for both.
+	ManagedBy string
+	// PaymentMode narrows to Yearly / Half-Yearly / Quarterly / Monthly, or "" for all.
+	PaymentMode string
+	// Sort orders the rows: "urgency" (default), "amount_desc", or "amount_asc".
+	Sort string
 	// Search matches the client, the title and the reference number.
 	Search string
 	Page   int64

@@ -22,3 +22,10 @@ type CronExecutionResult struct {
 type CronService interface {
 	RunDailyMaintenance(ctx context.Context) (*CronExecutionResult, error)
 }
+
+// ReminderLogRepository deduplicates automated renewal reminder emails across cron runs and
+// container restarts so clients never receive repeat spam for the same milestone.
+type ReminderLogRepository interface {
+	HasSentWithin(ctx context.Context, recordID, dueDateKey, milestone string, cooldown time.Duration) (bool, error)
+	MarkSent(ctx context.Context, recordID, dueDateKey, milestone string) error
+}

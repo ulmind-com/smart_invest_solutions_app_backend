@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"time"
 
 	"github.com/smart-invest-solutions/backend/internal/domain"
@@ -159,29 +160,72 @@ func (r *generalInsuranceRepository) ReassignOwner(ctx context.Context, fromUser
 	return result.ModifiedCount, nil
 }
 
+// generalInsuranceOwnerLookup joins the owning customer onto each motor policy. It is used both
+// before the count (when the count itself depends on the owner) and after pagination (when it does
+// not), so the two callers cannot drift apart.
+func generalInsuranceOwnerLookup() mongo.Pipeline {
+	return mongo.Pipeline{
+		bson.D{{Key: "$lookup", Value: bson.D{
+			{Key: "from", Value: usersCollection},
+			{Key: "localField", Value: "user_id"},
+			{Key: "foreignField", Value: "_id"},
+			{Key: "as", Value: "customer"},
+		}}},
+		bson.D{{Key: "$unwind", Value: bson.D{
+			{Key: "path", Value: "$customer"},
+			{Key: "preserveNullAndEmptyArrays", Value: true},
+		}}},
+	}
+}
+
+// generalInsuranceSearchStage narrows motor policies to those matching search on the vehicle
+// number, policy number, insurer, or the owner's name or phone, case-insensitively.
+//
+// The term is escaped before it reaches $regex, so an admin typing "." or "(" searches for that
+// character instead of injecting a pattern — a lone "(" would otherwise be an invalid expression and
+// fail the whole query, and ".*" would match everything.
+//
+// It reads $customer.*, so the owner lookup has to have run before this stage.
+func generalInsuranceSearchStage(search string) bson.D {
+	like := bson.D{{Key: "$regex", Value: regexp.QuoteMeta(search)}, {Key: "$options", Value: "i"}}
+	return bson.D{{Key: "$match", Value: bson.D{
+		{Key: "$or", Value: bson.A{
+			bson.D{{Key: "vehicle_no", Value: like}},
+			bson.D{{Key: "policy_no", Value: like}},
+			bson.D{{Key: "company_name", Value: like}},
+			bson.D{{Key: "customer.name", Value: like}},
+			bson.D{{Key: "customer.phone", Value: like}},
+		}},
+	}}}
+}
+
 // FindAllAdmin retrieves a paginated master list of every general insurance policy across all
 // clients, optionally restricted to a single agency (agencyID — empty means no restriction, used
 // to scope a plain admin's view to their own agency), each row enriched (via $lookup on the users
 // collection) with the owning customer's name, contact number, and Agency ID — this is what powers
 // the Admin "who has which policy" dashboard view.
-func (r *generalInsuranceRepository) FindAllAdmin(ctx context.Context, page, limit int64, agencyID string) ([]*domain.GeneralInsuranceWithCustomer, int64, error) {
+//
+// search, when non-empty, narrows to policies whose vehicle number, policy number, insurer or
+// owner (name or phone) contains it, case-insensitively. The term is taken literally — it is
+// escaped before it reaches $regex, so a caller typing "." or "(" searches for that character
+// rather than injecting a pattern.
+func (r *generalInsuranceRepository) FindAllAdmin(ctx context.Context, page, limit int64, agencyID, search string) ([]*domain.GeneralInsuranceWithCustomer, int64, error) {
 	skip := (page - 1) * limit
 
+	// The owner is joined before the count whenever the count depends on them — filtering by agency,
+	// or searching their name — so that `total` and the page it describes are the same set. Doing it
+	// late in those cases would count every policy and then return only the matching ones.
+	joinOwnerEarly := agencyID != "" || search != ""
+
 	basePipeline := mongo.Pipeline{}
+	if joinOwnerEarly {
+		basePipeline = append(basePipeline, generalInsuranceOwnerLookup()...)
+	}
 	if agencyID != "" {
-		basePipeline = append(basePipeline,
-			bson.D{{Key: "$lookup", Value: bson.D{
-				{Key: "from", Value: usersCollection},
-				{Key: "localField", Value: "user_id"},
-				{Key: "foreignField", Value: "_id"},
-				{Key: "as", Value: "customer"},
-			}}},
-			bson.D{{Key: "$unwind", Value: bson.D{
-				{Key: "path", Value: "$customer"},
-				{Key: "preserveNullAndEmptyArrays", Value: true},
-			}}},
-			agencyMatchStage(agencyID),
-		)
+		basePipeline = append(basePipeline, agencyMatchStage(agencyID))
+	}
+	if search != "" {
+		basePipeline = append(basePipeline, generalInsuranceSearchStage(search))
 	}
 
 	countPipeline := append(mongo.Pipeline{}, basePipeline...)
@@ -210,21 +254,11 @@ func (r *generalInsuranceRepository) FindAllAdmin(ctx context.Context, page, lim
 		bson.D{{Key: "$skip", Value: skip}},
 		bson.D{{Key: "$limit", Value: limit}},
 	)
-	// The customer lookup above only runs in basePipeline when filtering by agency; when it
-	// doesn't, it still needs to happen here so every row gets customer_name/contact/agency_id.
-	if agencyID == "" {
-		pipeline = append(pipeline,
-			bson.D{{Key: "$lookup", Value: bson.D{
-				{Key: "from", Value: usersCollection},
-				{Key: "localField", Value: "user_id"},
-				{Key: "foreignField", Value: "_id"},
-				{Key: "as", Value: "customer"},
-			}}},
-			bson.D{{Key: "$unwind", Value: bson.D{
-				{Key: "path", Value: "$customer"},
-				{Key: "preserveNullAndEmptyArrays", Value: true},
-			}}},
-		)
+	// When the owner was not needed for the count, the join happens here instead — after $limit, so
+	// it only runs for the rows actually being returned — because every row still has to carry
+	// customer_name/contact/agency_id.
+	if !joinOwnerEarly {
+		pipeline = append(pipeline, generalInsuranceOwnerLookup()...)
 	}
 	pipeline = append(pipeline,
 		bson.D{{Key: "$project", Value: bson.D{

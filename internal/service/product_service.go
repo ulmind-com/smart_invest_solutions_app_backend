@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"strings"
 
 	"github.com/rs/zerolog/log"
 	"github.com/smart-invest-solutions/backend/internal/domain"
@@ -66,8 +67,10 @@ func (s *productService) CreateProduct(ctx context.Context, requesterRole string
 	}
 
 	product := &domain.Product{
-		Name:        dto.Name,
+		Name:        strings.TrimSpace(dto.Name),
 		Category:    dto.Category,
+		CompanyName: strings.TrimSpace(dto.CompanyName),
+		PlanCode:    strings.TrimSpace(dto.PlanCode),
 		Description: dto.Description,
 		KeyBenefits: dto.KeyBenefits,
 		IsActive:    isActive,

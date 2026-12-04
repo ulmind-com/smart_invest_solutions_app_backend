@@ -101,10 +101,10 @@ func TestCronHandler_RunCron_Authorized_Variations(t *testing.T) {
 	}
 
 	testCases := []struct {
-		name       string
-		method     string
-		url        string
-		headers    map[string]string
+		name    string
+		method  string
+		url     string
+		headers map[string]string
 	}{
 		{
 			name:   "Via X-Cron-Secret header (POST)",
@@ -158,4 +158,44 @@ func TestCronHandler_RunCron_Authorized_Variations(t *testing.T) {
 			svc.AssertExpectations(t)
 		})
 	}
+}
+
+// An empty configured secret is how production signals "no real CRON_SECRET was set" — the endpoint
+// must then deny everyone, including anyone who read the public placeholder out of the source.
+func TestCronDeniesEveryCallerWhenNoSecretIsConfigured(t *testing.T) {
+	svc := new(mockCronService)
+	// Deliberately not set up with .On(...): a reachable handler would panic on the unexpected call,
+	// which is exactly the failure this test should catch.
+	r := setupCronTestRouter(svc, "")
+
+	attempts := []string{
+		"smartwealth-cron-secret-2026", // the placeholder from config.go
+		"",
+		"anything",
+	}
+	for _, secret := range attempts {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/cron/run?secret="+secret, nil)
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("secret %q returned %d, want 401 while cron is disabled", secret, rec.Code)
+		}
+	}
+	svc.AssertNotCalled(t, "RunDailyMaintenance", mock.Anything)
+}
+
+// With a real secret configured, the placeholder must not be accepted as an alternative.
+func TestCronRejectsThePublicPlaceholderWhenARealSecretIsSet(t *testing.T) {
+	svc := new(mockCronService)
+	r := setupCronTestRouter(svc, "a-real-strong-secret")
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/cron/run?secret=smartwealth-cron-secret-2026", nil)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusUnauthorized {
+		t.Errorf("the public placeholder returned %d, want 401", rec.Code)
+	}
+	svc.AssertNotCalled(t, "RunDailyMaintenance", mock.Anything)
 }

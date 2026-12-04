@@ -277,7 +277,41 @@ func GetMigrations(cfg *config.Config) []Migration {
 			Description: "Retire the separate referral code — the Agency ID is the only code",
 			Up:          retireReferralCodes,
 		},
+		{
+			Version:     13,
+			Description: "Index the policy request queue, and stop a client queueing one product twice",
+			Up:          indexPolicyRequests,
+		},
 	}
+}
+
+// indexPolicyRequests prepares the collection behind the catalog-to-policy approval queue.
+//
+// Two read paths and one rule:
+//   - a client opening their own list reads by (user_id, status);
+//   - an admin working the inbox reads by (agency_id, status) newest first;
+//   - and a client may have only one *pending* request per product, which is enforced here rather
+//     than only in the service, because two taps on "Request" can arrive at the same moment and a
+//     check-then-insert in application code cannot see the other one. The index is partial so it
+//     binds only pending rows: once a request is decided the client is free to ask again, which is
+//     what should happen if their circumstances change.
+func indexPolicyRequests(ctx context.Context, db *mongo.Database) error {
+	_, err := db.Collection("policy_requests").Indexes().CreateMany(ctx, []mongo.IndexModel{
+		{
+			Keys: bson.D{{Key: "user_id", Value: 1}, {Key: "status", Value: 1}, {Key: "created_at", Value: -1}},
+		},
+		{
+			Keys: bson.D{{Key: "agency_id", Value: 1}, {Key: "status", Value: 1}, {Key: "created_at", Value: -1}},
+		},
+		{
+			Keys: bson.D{{Key: "user_id", Value: 1}, {Key: "product_id", Value: 1}},
+			Options: options.Index().
+				SetName("one_pending_request_per_product").
+				SetUnique(true).
+				SetPartialFilterExpression(bson.D{{Key: "status", Value: "PENDING"}}),
+		},
+	})
+	return err
 }
 
 // retireReferralCodes removes the separate advisor referral code from the platform.

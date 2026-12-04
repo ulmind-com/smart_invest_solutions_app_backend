@@ -76,6 +76,8 @@ func (h *ProductHandler) CreateProduct(c *gin.Context) {
 	dto := domain.CreateProductDTO{
 		Name:        name,
 		Category:    c.PostForm("category"),
+		CompanyName: c.PostForm("company_name"),
+		PlanCode:    c.PostForm("plan_code"),
 		Description: c.PostForm("description"),
 		KeyBenefits: parseKeyBenefits(c.PostFormArray("key_benefits")),
 	}
@@ -224,6 +226,14 @@ func (h *ProductHandler) UpdateProduct(c *gin.Context) {
 	}
 	if category := c.PostForm("category"); category != "" {
 		dto.Category = &category
+	}
+	if companyName, exists := c.GetPostForm("company_name"); exists {
+		trimmed := strings.TrimSpace(companyName)
+		dto.CompanyName = &trimmed
+	}
+	if planCode, exists := c.GetPostForm("plan_code"); exists {
+		trimmed := strings.TrimSpace(planCode)
+		dto.PlanCode = &trimmed
 	}
 	if description, exists := c.GetPostForm("description"); exists {
 		dto.Description = &description

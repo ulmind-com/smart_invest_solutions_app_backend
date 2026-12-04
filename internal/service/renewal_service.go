@@ -60,7 +60,7 @@ func (s *renewalService) GetRenewals(ctx context.Context, requesterRole, request
 	summary := summarizeRenewals(rows)
 
 	rows = filterRenewals(rows, query)
-	sortRenewals(rows)
+	sortRenewals(rows, query.Sort)
 
 	total := int64(len(rows))
 	page := paginateRenewals(rows, query.Page, query.Limit)
@@ -106,6 +106,7 @@ func (s *renewalService) collectRows(ctx context.Context, from, to time.Time, ag
 			company:     p.CompanyName,
 			insured:     p.PolicyDetails.LifeInsuredName,
 			amount:      p.PremiumDetails.InstallmentPremium,
+			paymentMode: p.PremiumDetails.PaymentMode,
 			label:       "Premium due",
 			due:         due,
 			today:       today,
@@ -142,6 +143,7 @@ func (s *renewalService) collectRows(ctx context.Context, from, to time.Time, ag
 			company:     p.CompanyName,
 			insured:     p.PolicyDetails.PrimaryInsuredName,
 			amount:      amount,
+			paymentMode: p.PremiumDetails.PaymentMode,
 			label:       label,
 			due:         due,
 			today:       today,
@@ -217,6 +219,7 @@ type renewalRowInput struct {
 	company     string
 	insured     string
 	amount      float64
+	paymentMode string
 	label       string
 	due         time.Time
 	today       int
@@ -237,6 +240,7 @@ func newRenewalRow(in renewalRowInput) *domain.RenewalRow {
 		Company:     in.company,
 		InsuredName: in.insured,
 		Amount:      in.amount,
+		PaymentMode: in.paymentMode,
 		Label:       in.label,
 		DueDate:     in.due,
 		DaysLeft:    daysLeft,
@@ -325,6 +329,18 @@ func filterRenewals(rows []*domain.RenewalRow, query domain.RenewalQuery) []*dom
 		if !renewalInWindow(row, query.Window) {
 			continue
 		}
+		if query.Status == "overdue" && !row.IsOverdue {
+			continue
+		}
+		if query.Status == "upcoming" && row.IsOverdue {
+			continue
+		}
+		if query.ManagedBy != "" && row.ManagedBy != query.ManagedBy {
+			continue
+		}
+		if query.PaymentMode != "" && !strings.EqualFold(row.PaymentMode, query.PaymentMode) {
+			continue
+		}
 		if needle != "" && !renewalMatches(row, needle) {
 			continue
 		}
@@ -365,10 +381,20 @@ func renewalMatches(row *domain.RenewalRow, needle string) bool {
 	return false
 }
 
-// sortRenewals puts the work in the order it gets done: most overdue first, then soonest due. Ties
-// break on the client's name so the order is stable rather than arbitrary.
-func sortRenewals(rows []*domain.RenewalRow) {
+// sortRenewals puts the work in the order requested: urgency (most overdue first, then soonest
+// due), highest amount, or lowest amount. Ties break stably by urgency and client name.
+func sortRenewals(rows []*domain.RenewalRow, sortBy string) {
 	sort.SliceStable(rows, func(i, j int) bool {
+		switch sortBy {
+		case "amount_desc":
+			if rows[i].Amount != rows[j].Amount {
+				return rows[i].Amount > rows[j].Amount
+			}
+		case "amount_asc":
+			if rows[i].Amount != rows[j].Amount {
+				return rows[i].Amount < rows[j].Amount
+			}
+		}
 		if rows[i].DaysLeft != rows[j].DaysLeft {
 			return rows[i].DaysLeft < rows[j].DaysLeft
 		}
@@ -411,6 +437,28 @@ func renewalTotalPages(total, limit int64) int64 {
 func normalizeRenewalQuery(query domain.RenewalQuery) domain.RenewalQuery {
 	query.AgencyID = strings.TrimSpace(query.AgencyID)
 	query.Search = strings.TrimSpace(query.Search)
+	query.PaymentMode = strings.TrimSpace(query.PaymentMode)
+
+	switch strings.ToLower(strings.TrimSpace(query.Status)) {
+	case "overdue", "upcoming":
+		query.Status = strings.ToLower(strings.TrimSpace(query.Status))
+	default:
+		query.Status = ""
+	}
+
+	switch strings.ToLower(strings.TrimSpace(query.ManagedBy)) {
+	case domain.ManagedByAgency, domain.ManagedByClient:
+		query.ManagedBy = strings.ToLower(strings.TrimSpace(query.ManagedBy))
+	default:
+		query.ManagedBy = ""
+	}
+
+	switch strings.ToLower(strings.TrimSpace(query.Sort)) {
+	case "amount_desc", "amount_asc":
+		query.Sort = strings.ToLower(strings.TrimSpace(query.Sort))
+	default:
+		query.Sort = "urgency"
+	}
 
 	kind := strings.ToLower(strings.TrimSpace(query.Kind))
 	if !domain.IsValidRenewalKind(kind) {

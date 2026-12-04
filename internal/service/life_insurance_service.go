@@ -17,6 +17,8 @@ type lifeInsuranceService struct {
 	userRepo         domain.UserRepository
 	familyMemberRepo domain.FamilyMemberRepository
 	emailSvc         email.EmailService
+	productRepo      domain.ProductRepository
+	productAccessSvc domain.ClientProductAccessService
 }
 
 // NewLifeInsuranceService creates a new instance of LifeInsuranceService.
@@ -31,6 +33,13 @@ func NewLifeInsuranceService(repo domain.LifeInsuranceRepository, userRepo domai
 // SetEmailService injects the email service for transactional policy notifications.
 func (s *lifeInsuranceService) SetEmailService(emailSvc email.EmailService) {
 	s.emailSvc = emailSvc
+}
+
+// SetProductCatalog wires the catalog repository & access rules so client policy creation can
+// require and validate a Super Admin-created product.
+func (s *lifeInsuranceService) SetProductCatalog(productRepo domain.ProductRepository, productAccessSvc domain.ClientProductAccessService) {
+	s.productRepo = productRepo
+	s.productAccessSvc = productAccessSvc
 }
 
 func (s *lifeInsuranceService) resolveAdvisor(ctx context.Context, agencyID string) (string, string) {
@@ -126,13 +135,36 @@ func (s *lifeInsuranceService) CreatePolicy(ctx context.Context, requesterRole, 
 		return nil, fmt.Errorf("premium paying term (%d years) cannot be longer than the policy term (%d years)", dto.PolicyDetails.PPT, dto.PolicyDetails.Term)
 	}
 
+	product, err := resolveCatalogProductForPolicy(
+		ctx, s.productRepo, s.productAccessSvc,
+		requesterRole, requesterID, dto.ProductID, domain.ProductCategoryLife,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	companyName := strings.TrimSpace(dto.CompanyName)
+	planName := strings.TrimSpace(dto.PolicyDetails.PlanName)
+	var productID *bson.ObjectID
+	if product != nil {
+		idCopy := product.ID
+		productID = &idCopy
+		if !isAgencyStaff(requesterRole) || planName == "" {
+			planName = product.Name
+		}
+		if strings.TrimSpace(product.CompanyName) != "" && (!isAgencyStaff(requesterRole) || companyName == "") {
+			companyName = strings.TrimSpace(product.CompanyName)
+		}
+	}
+
 	policy := &domain.LifeInsurance{
 		UserID:         userID,
 		FamilyMemberID: familyMemberID,
-		CompanyName:    dto.CompanyName,
+		ProductID:      productID,
+		CompanyName:    companyName,
 		PolicyDetails: domain.PolicyDetails{
 			PolicyNo:        dto.PolicyDetails.PolicyNo,
-			PlanName:        dto.PolicyDetails.PlanName,
+			PlanName:        planName,
 			LifeInsuredName: familyMember.Name, // derived from the family member, cached for record-keeping
 			NomineeName:     dto.PolicyDetails.NomineeName,
 			SumAssured:      dto.PolicyDetails.SumAssured,
@@ -203,6 +235,9 @@ func (s *lifeInsuranceService) GetPolicyByID(ctx context.Context, requesterRole,
 	}
 
 	if err := s.checkOwnership(ctx, requesterRole, requesterID, policy.UserID); err != nil {
+		return nil, err
+	}
+	if err := ensureClientMayModify(requesterRole, policy.ManagedBy); err != nil {
 		return nil, err
 	}
 
@@ -307,6 +342,9 @@ func (s *lifeInsuranceService) UpdatePolicy(ctx context.Context, requesterRole, 
 		// Who manages a record is the agency's call: a client can't hand their own record over,
 		// nor claim one the agency maintains.
 		dto.ManagedBy = nil
+		if existing.ProductID != nil {
+			dto.PlanName = nil
+		}
 	}
 
 	if dto.FamilyMemberID != nil {
@@ -439,6 +477,9 @@ func (s *lifeInsuranceService) MarkPremiumPaid(ctx context.Context, requesterRol
 		return nil, err
 	}
 	if err := s.checkOwnership(ctx, requesterRole, requesterID, policy.UserID); err != nil {
+		return nil, err
+	}
+	if err := ensureClientMayModify(requesterRole, policy.ManagedBy); err != nil {
 		return nil, err
 	}
 

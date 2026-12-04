@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"crypto/subtle"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -48,12 +49,15 @@ func (h *CronHandler) isAuthorized(c *gin.Context) bool {
 		secret = c.Query("key")
 	}
 
+	// No fallback. An empty configured secret means production started without a real CRON_SECRET
+	// (config.Load clears the public placeholder there), so every caller is denied rather than the
+	// endpoint accepting a secret that anyone can read in the source.
 	expected := h.cfg.CronSecret
 	if expected == "" {
-		expected = "smartwealth-cron-secret-2026"
+		return false
 	}
 
-	return secret != "" && secret == expected
+	return secret != "" && subtle.ConstantTimeCompare([]byte(secret), []byte(expected)) == 1
 }
 
 // RunCron executes platform maintenance tasks.

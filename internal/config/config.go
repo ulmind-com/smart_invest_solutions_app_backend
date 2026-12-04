@@ -11,6 +11,10 @@ import (
 // It must never be allowed to reach a production deployment — see Load().
 const defaultJWTSecret = "default-secret-change-me"
 
+// defaultCronSecret is the development placeholder for CRON_SECRET. It is public (it lives in this
+// file), so production refuses it — see the guard in Load().
+const defaultCronSecret = "smartwealth-cron-secret-2026"
+
 // Config holds all configuration for the application.
 type Config struct {
 	MongoDBURI         string
@@ -48,7 +52,7 @@ func Load() *Config {
 		ResendAPIKey:       getEnv("RESEND_API_KEY", ""),
 		SuperAdminEmail:    getEnv("SUPER_ADMIN_EMAIL", "super@admin.com"),
 		SuperAdminPassword: getEnv("SUPER_ADMIN_PASSWORD", "superadmin123"),
-		CronSecret:         getEnv("CRON_SECRET", "smartwealth-cron-secret-2026"),
+		CronSecret:         getEnv("CRON_SECRET", defaultCronSecret),
 	}
 
 	if cfg.IsProduction() {
@@ -57,6 +61,17 @@ func Load() *Config {
 		}
 		if _, ok := os.LookupEnv("SUPER_ADMIN_PASSWORD"); !ok {
 			log.Println("WARNING: SUPER_ADMIN_PASSWORD not set in production — falling back to the default seed password. Set it and rotate the account after first login.")
+		}
+		// The placeholder is in the public source, and /cron/run sends client email and mutates
+		// account state — so accepting it in production would let anyone trigger both. The secret is
+		// cleared instead of fatal: the server still boots and serves the app, and the cron endpoint
+		// denies every caller until a real CRON_SECRET is set (see CronHandler.isAuthorized).
+		if _, ok := os.LookupEnv("CRON_SECRET"); !ok {
+			cfg.CronSecret = ""
+			log.Println("WARNING: CRON_SECRET not set in production — the cron endpoint is DISABLED until one is configured.")
+		} else if cfg.CronSecret == defaultCronSecret {
+			cfg.CronSecret = ""
+			log.Println("WARNING: CRON_SECRET is still the public default — the cron endpoint is DISABLED. Set a strong, unique CRON_SECRET.")
 		}
 		if cfg.JWTSecret == "" || cfg.JWTSecret == defaultJWTSecret {
 			log.Fatal("FATAL: JWT_SECRET must be set to a strong, unique value in production (refusing to start with the default placeholder)")

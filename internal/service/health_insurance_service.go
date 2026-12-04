@@ -14,6 +14,8 @@ type healthInsuranceService struct {
 	repo             domain.HealthInsuranceRepository
 	userRepo         domain.UserRepository
 	familyMemberRepo domain.FamilyMemberRepository
+	productRepo      domain.ProductRepository
+	productAccessSvc domain.ClientProductAccessService
 }
 
 // NewHealthInsuranceService creates a new instance of HealthInsuranceService.
@@ -23,6 +25,13 @@ func NewHealthInsuranceService(repo domain.HealthInsuranceRepository, userRepo d
 		userRepo:         userRepo,
 		familyMemberRepo: familyMemberRepo,
 	}
+}
+
+// SetProductCatalog wires the catalog repository & access rules so client policy creation can
+// require and validate a Super Admin-created product.
+func (s *healthInsuranceService) SetProductCatalog(productRepo domain.ProductRepository, productAccessSvc domain.ClientProductAccessService) {
+	s.productRepo = productRepo
+	s.productAccessSvc = productAccessSvc
 }
 
 // resolveTargetUserID determines which client account a policy belongs to: a client always acts
@@ -103,13 +112,36 @@ func (s *healthInsuranceService) CreatePolicy(ctx context.Context, requesterRole
 		return nil, fmt.Errorf("date of commencement must be before the expiry date")
 	}
 
+	product, err := resolveCatalogProductForPolicy(
+		ctx, s.productRepo, s.productAccessSvc,
+		requesterRole, requesterID, dto.ProductID, domain.ProductCategoryHealth,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	companyName := strings.TrimSpace(dto.CompanyName)
+	planName := strings.TrimSpace(dto.PolicyDetails.PlanName)
+	var productID *bson.ObjectID
+	if product != nil {
+		idCopy := product.ID
+		productID = &idCopy
+		if !isAgencyStaff(requesterRole) || planName == "" {
+			planName = product.Name
+		}
+		if strings.TrimSpace(product.CompanyName) != "" && (!isAgencyStaff(requesterRole) || companyName == "") {
+			companyName = strings.TrimSpace(product.CompanyName)
+		}
+	}
+
 	policy := &domain.HealthInsurance{
 		UserID:         userID,
 		FamilyMemberID: familyMemberID,
-		CompanyName:    dto.CompanyName,
+		ProductID:      productID,
+		CompanyName:    companyName,
 		PolicyDetails: domain.HealthPolicyDetails{
 			PolicyNo:           dto.PolicyDetails.PolicyNo,
-			PlanName:           dto.PolicyDetails.PlanName,
+			PlanName:           planName,
 			PrimaryInsuredName: familyMember.Name, // derived from the family member, cached for record-keeping
 			SumInsured:         dto.PolicyDetails.SumInsured,
 			DOC:                dto.PolicyDetails.DOC,
@@ -141,6 +173,9 @@ func (s *healthInsuranceService) GetPolicyByID(ctx context.Context, requesterRol
 	}
 
 	if err := s.checkOwnership(ctx, requesterRole, requesterID, policy.UserID); err != nil {
+		return nil, err
+	}
+	if err := ensureClientMayModify(requesterRole, policy.ManagedBy); err != nil {
 		return nil, err
 	}
 
@@ -244,6 +279,9 @@ func (s *healthInsuranceService) UpdatePolicy(ctx context.Context, requesterRole
 		// Who manages a record is the agency's call: a client can't hand their own record over,
 		// nor claim one the agency maintains.
 		dto.ManagedBy = nil
+		if existing.ProductID != nil {
+			dto.PlanName = nil
+		}
 	}
 
 	if dto.FamilyMemberID != nil {
@@ -327,6 +365,9 @@ func (s *healthInsuranceService) MarkPremiumPaid(ctx context.Context, requesterR
 		return nil, err
 	}
 	if err := s.checkOwnership(ctx, requesterRole, requesterID, policy.UserID); err != nil {
+		return nil, err
+	}
+	if err := ensureClientMayModify(requesterRole, policy.ManagedBy); err != nil {
 		return nil, err
 	}
 

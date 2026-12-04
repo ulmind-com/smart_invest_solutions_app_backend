@@ -15,6 +15,7 @@ type cronService struct {
 	userService    domain.UserService
 	renewalService domain.RenewalService
 	emailSvc       email.EmailService
+	reminderLog    domain.ReminderLogRepository
 }
 
 // NewCronService creates a new instance of CronService.
@@ -30,6 +31,11 @@ func NewCronService(
 		renewalService: renewalService,
 		emailSvc:       emailSvc,
 	}
+}
+
+// SetReminderLog wires persistent deduplication for client renewal reminders.
+func (s *cronService) SetReminderLog(repo domain.ReminderLogRepository) {
+	s.reminderLog = repo
 }
 
 // RunDailyMaintenance executes scheduled system maintenance:
@@ -92,28 +98,49 @@ func (s *cronService) RunDailyMaintenance(ctx context.Context) (*domain.CronExec
 		}
 	}
 
-	// Task 3: Send client renewal reminders for upcoming/overdue policies
+	// Task 3: Send client renewal reminders for upcoming/overdue policies across all pages
 	if s.emailSvc != nil && s.renewalService != nil {
-		query := domain.RenewalQuery{
-			Window: domain.RenewalWindow30,
-			Page:   1,
-			Limit:  200,
-		}
-		page, err := s.renewalService.GetRenewals(ctx, domain.RoleSuperAdmin, "", query)
-		if err != nil {
-			log.Warn().Err(err).Msg("[Cron] Failed to fetch renewals for client reminder dispatch")
-		} else if page != nil && len(page.Items) > 0 {
-			userCache := make(map[string]*domain.User)
+		userCache := make(map[string]*domain.User)
+		advisorCache := make(map[string]*domain.User)
+		sentInRun := make(map[string]bool)
+
+		for pageNum := int64(1); ; pageNum++ {
+			query := domain.RenewalQuery{
+				Window: domain.RenewalWindow30,
+				Page:   pageNum,
+				Limit:  200,
+			}
+			page, err := s.renewalService.GetRenewals(ctx, domain.RoleSuperAdmin, "", query)
+			if err != nil {
+				log.Warn().Err(err).Int64("page", pageNum).Msg("[Cron] Failed to fetch renewals for client reminder dispatch")
+				break
+			}
+			if page == nil || len(page.Items) == 0 {
+				break
+			}
 
 			for _, row := range page.Items {
-				// Send reminders for policies due in <= 7 days, due today (0), exactly 30 days, or overdue
-				isReminderWindow := row.DaysLeft <= 7 || row.DaysLeft == 30 || row.IsOverdue
-				if !isReminderWindow || row.ClientID == "" {
+				milestone, cooldown, ok := renewalReminderMilestone(row)
+				if !ok || row.ClientID == "" {
 					continue
 				}
 
-				user, ok := userCache[row.ClientID]
-				if !ok {
+				dueDateKey := row.DueDate.UTC().Format("2006-01-02")
+				runKey := row.RecordID + "|" + dueDateKey + "|" + milestone
+				if sentInRun[runKey] {
+					continue
+				}
+				if s.reminderLog != nil {
+					alreadySent, checkErr := s.reminderLog.HasSentWithin(ctx, row.RecordID, dueDateKey, milestone, cooldown)
+					if checkErr != nil {
+						log.Warn().Err(checkErr).Str("record_id", row.RecordID).Msg("[Cron] Reminder log check failed")
+					} else if alreadySent {
+						continue
+					}
+				}
+
+				user, seenUser := userCache[row.ClientID]
+				if !seenUser {
 					clientObjID, parseErr := bson.ObjectIDFromHex(row.ClientID)
 					if parseErr != nil {
 						continue
@@ -127,29 +154,60 @@ func (s *cronService) RunDailyMaintenance(ctx context.Context) (*domain.CronExec
 					}
 				}
 
-				if user != nil && user.Email != "" && user.IsActive {
-					reminderData := email.RenewalReminderData{
-						PolicyType:     row.Kind,
-						PolicyNo:       row.Reference,
-						PlanName:       row.Title,
-						CompanyName:    row.Company,
-						InsuredName:    row.InsuredName,
-						AmountDue:      row.Amount,
-						DueDate:        row.DueDate,
-						DaysLeft:       row.DaysLeft,
-						IsOverdue:      row.IsOverdue,
-						PaymentMode:    row.Label,
-						AdvisorName:    row.AgencyName,
-						AdvisorContact: user.Phone,
-					}
+				if user == nil || user.Email == "" || !user.IsActive {
+					continue
+				}
 
-					if sendErr := s.emailSvc.SendRenewalReminderEmail(ctx, user.Email, user.Name, reminderData); sendErr != nil {
-						log.Warn().Err(sendErr).Str("policy_no", row.Reference).Msg("[Cron] Failed to send renewal reminder email")
-					} else {
-						result.ClientRenewalAlertsSent++
-						log.Info().Str("client", user.Email).Str("policy_no", row.Reference).Msg("[Cron] Sent automated renewal reminder email")
+				advisorName := row.AgencyName
+				advisorPhone := ""
+				if row.AgencyID != "" {
+					advisor, seenAdvisor := advisorCache[row.AgencyID]
+					if !seenAdvisor {
+						if a, findErr := s.userRepo.FindByAdminID(ctx, row.AgencyID); findErr == nil && a != nil {
+							advisor = a
+						}
+						advisorCache[row.AgencyID] = advisor
+					}
+					if advisor != nil {
+						if advisorName == "" {
+							advisorName = advisor.Name
+						}
+						advisorPhone = advisor.Phone
 					}
 				}
+
+				reminderData := email.RenewalReminderData{
+					PolicyType:     row.Kind,
+					PolicyNo:       row.Reference,
+					PlanName:       row.Title,
+					CompanyName:    row.Company,
+					InsuredName:    row.InsuredName,
+					AmountDue:      row.Amount,
+					DueDate:        row.DueDate,
+					DaysLeft:       row.DaysLeft,
+					IsOverdue:      row.IsOverdue,
+					PaymentMode:    row.PaymentMode,
+					AdvisorName:    advisorName,
+					AdvisorContact: advisorPhone,
+				}
+				if reminderData.PaymentMode == "" {
+					reminderData.PaymentMode = row.Label
+				}
+
+				if sendErr := s.emailSvc.SendRenewalReminderEmail(ctx, user.Email, user.Name, reminderData); sendErr != nil {
+					log.Warn().Err(sendErr).Str("policy_no", row.Reference).Msg("[Cron] Failed to send renewal reminder email")
+				} else {
+					sentInRun[runKey] = true
+					if s.reminderLog != nil {
+						_ = s.reminderLog.MarkSent(ctx, row.RecordID, dueDateKey, milestone)
+					}
+					result.ClientRenewalAlertsSent++
+					log.Info().Str("client", user.Email).Str("policy_no", row.Reference).Str("milestone", milestone).Msg("[Cron] Sent automated renewal reminder email")
+				}
+			}
+
+			if pageNum >= page.TotalPages {
+				break
 			}
 		}
 	}
@@ -166,4 +224,21 @@ func (s *cronService) RunDailyMaintenance(ctx context.Context) (*domain.CronExec
 		Msg("[Cron] RunDailyMaintenance finished")
 
 	return result, nil
+}
+
+// renewalReminderMilestone maps a renewal's days-left to its reminder bucket and repeat cooldown
+// so clients receive timely notices (30d, 7d, due day, and weekly while overdue) without daily spam.
+func renewalReminderMilestone(row *domain.RenewalRow) (string, time.Duration, bool) {
+	switch {
+	case row.IsOverdue:
+		return "overdue", 7 * 24 * time.Hour, true
+	case row.DaysLeft == 0:
+		return "0d", 48 * time.Hour, true
+	case row.DaysLeft > 0 && row.DaysLeft <= 7:
+		return "7d", 8 * 24 * time.Hour, true
+	case row.DaysLeft == 30:
+		return "30d", 35 * 24 * time.Hour, true
+	default:
+		return "", 0, false
+	}
 }

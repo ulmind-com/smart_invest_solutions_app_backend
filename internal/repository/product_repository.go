@@ -158,6 +158,12 @@ func (r *productRepository) Update(ctx context.Context, id bson.ObjectID, dto *d
 	if dto.Category != nil {
 		updateFields["category"] = *dto.Category
 	}
+	if dto.CompanyName != nil {
+		updateFields["company_name"] = *dto.CompanyName
+	}
+	if dto.PlanCode != nil {
+		updateFields["plan_code"] = *dto.PlanCode
+	}
 	if dto.Description != nil {
 		updateFields["description"] = *dto.Description
 	}

@@ -9,13 +9,15 @@ import (
 
 // GeneralInsurance represents a vehicle/general insurance policy record associated with a user.
 type GeneralInsurance struct {
-	ID           bson.ObjectID `bson:"_id,omitempty" json:"id"`
-	UserID       bson.ObjectID `bson:"user_id" json:"user_id"`
-	VehicleNo    string        `bson:"vehicle_no" json:"vehicle_no" binding:"required"`
-	PolicyNo     string        `bson:"policy_no" json:"policy_no" binding:"required"`
-	DateOfExpiry string        `bson:"date_of_expiry" json:"date_of_expiry" binding:"required"` // Format: YYYY-MM-DD
-	CompanyName  string        `bson:"company_name" json:"company_name" binding:"required"`
-	AdvisorName  string        `bson:"advisor_name,omitempty" json:"advisor_name,omitempty"`
+	ID           bson.ObjectID  `bson:"_id,omitempty" json:"id"`
+	UserID       bson.ObjectID  `bson:"user_id" json:"user_id"`
+	ProductID    *bson.ObjectID `bson:"product_id,omitempty" json:"product_id,omitempty"`
+	ProductName  string         `bson:"product_name,omitempty" json:"product_name,omitempty"`
+	VehicleNo    string         `bson:"vehicle_no" json:"vehicle_no" binding:"required"`
+	PolicyNo     string         `bson:"policy_no" json:"policy_no" binding:"required"`
+	DateOfExpiry string         `bson:"date_of_expiry" json:"date_of_expiry" binding:"required"` // Format: YYYY-MM-DD
+	CompanyName  string         `bson:"company_name" json:"company_name" binding:"required"`
+	AdvisorName  string         `bson:"advisor_name,omitempty" json:"advisor_name,omitempty"`
 	// ManagedBy records who maintains this record — see the ManagedBy constants. Stamped at
 	// creation from the caller's role; only agency staff can change it afterwards.
 	ManagedBy      string    `bson:"managed_by,omitempty" json:"managed_by,omitempty"`
@@ -29,6 +31,7 @@ type CreateGeneralInsuranceDTO struct {
 	// UserID files the policy under that client instead of the caller. Agency staff only — a client
 	// sending it is ignored, so nobody can write a record into someone else's portfolio.
 	UserID         string `json:"user_id,omitempty" example:"64f1a2b3c4d5e6f7a8b9c0d1"`
+	ProductID      string `json:"product_id,omitempty"`
 	VehicleNo      string `json:"vehicle_no" binding:"required"`
 	PolicyNo       string `json:"policy_no" binding:"required"`
 	DateOfExpiry   string `json:"date_of_expiry" binding:"required"`
@@ -86,8 +89,9 @@ type GeneralInsuranceRepository interface {
 	Delete(ctx context.Context, id, userID bson.ObjectID) error
 	DeleteAllByUserID(ctx context.Context, userID bson.ObjectID) error
 	// agencyID, when non-empty, restricts results to policies whose owning customer belongs to
-	// that agency.
-	FindAllAdmin(ctx context.Context, page, limit int64, agencyID string) ([]*GeneralInsuranceWithCustomer, int64, error)
+	// that agency. search, when non-empty, narrows to policies matching it on vehicle number,
+	// policy number, insurer or owner (name or phone), case-insensitively and taken literally.
+	FindAllAdmin(ctx context.Context, page, limit int64, agencyID, search string) ([]*GeneralInsuranceWithCustomer, int64, error)
 	// ReassignOwner moves every policy owned by fromUserID to toUserID — used by
 	// MergeFamilyAccounts — and returns how many records were moved.
 	ReassignOwner(ctx context.Context, fromUserID, toUserID bson.ObjectID) (int64, error)
@@ -105,6 +109,7 @@ type GeneralInsuranceService interface {
 	GetInsurancesByUserIDAdmin(ctx context.Context, requesterRole, requesterID, targetUserIDStr string) (*GeneralInsuranceListResponse, error)
 	DeleteAllByUserID(ctx context.Context, userIDStr string) error
 	// GetAllInsurancesAdmin lists the agency's motor policies. agencyID is honoured only for a
-	// super_admin — see LifeInsuranceService.GetAllPolicies for the exact rule.
-	GetAllInsurancesAdmin(ctx context.Context, requesterRole, requesterID string, page, limit int64, agencyID string) ([]*GeneralInsuranceWithCustomer, int64, error)
+	// super_admin — see LifeInsuranceService.GetAllPolicies for the exact rule. search narrows the
+	// list the way the master screen's search box does; "" returns everything in scope.
+	GetAllInsurancesAdmin(ctx context.Context, requesterRole, requesterID string, page, limit int64, agencyID, search string) ([]*GeneralInsuranceWithCustomer, int64, error)
 }

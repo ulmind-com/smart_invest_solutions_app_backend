@@ -32,6 +32,7 @@ type HealthInsurance struct {
 	ID             bson.ObjectID        `bson:"_id,omitempty" json:"id"`
 	UserID         bson.ObjectID        `bson:"user_id" json:"user_id"`
 	FamilyMemberID bson.ObjectID        `bson:"family_member_id" json:"family_member_id"`
+	ProductID      *bson.ObjectID       `bson:"product_id,omitempty" json:"product_id,omitempty"`
 	CompanyName    string               `bson:"company_name" json:"company_name"` // e.g. Star Health, Care Health
 	PolicyDetails  HealthPolicyDetails  `bson:"policy_details" json:"policy_details"`
 	PremiumDetails HealthPremiumDetails `bson:"premium_details" json:"premium_details"`
@@ -88,6 +89,7 @@ type CreateHealthPremiumDetailsDTO struct {
 type CreateHealthInsuranceDTO struct {
 	UserID         string                        `json:"user_id,omitempty" example:"64f1a2b3c4d5e6f7a8b9c0d1"`
 	FamilyMemberID string                        `json:"family_member_id" binding:"required"`
+	ProductID      string                        `json:"product_id,omitempty"`
 	CompanyName    string                        `json:"company_name" binding:"required"`
 	PolicyDetails  CreateHealthPolicyDetailsDTO  `json:"policy_details" binding:"required"`
 	PremiumDetails CreateHealthPremiumDetailsDTO `json:"premium_details" binding:"required"`

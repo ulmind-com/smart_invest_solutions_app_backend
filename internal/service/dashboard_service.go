@@ -198,7 +198,7 @@ func (s *dashboardService) GetAdminDashboard(ctx context.Context, requesterRole,
 		if scopedButUnresolved {
 			return nil
 		}
-		_, total, err := s.generalInsuranceRepo.FindAllAdmin(gctx, 1, 1, agencyFilter)
+		_, total, err := s.generalInsuranceRepo.FindAllAdmin(gctx, 1, 1, agencyFilter, "")
 		generalTotal = total
 		return err
 	})

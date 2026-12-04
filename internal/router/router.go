@@ -96,7 +96,9 @@ func Setup(db *database.MongoDB, cfg *config.Config) *gin.Engine {
 	productAccessRepo := repository.NewClientProductAccessRepository(db.Database)
 	renewalRepo := repository.NewRenewalRepository(db.Database)
 	announcementRepo := repository.NewAnnouncementRepository(db.Database)
+	policyRequestRepo := repository.NewPolicyRequestRepository(db.Database)
 	emailVerifRepo := repository.NewEmailVerificationRepository(db.Database)
+	reminderLogRepo := repository.NewReminderLogRepository(db.Database)
 
 	// Initialize Services
 	userSvcConcrete := service.NewUserService(userRepo, cfg, emailSvc)
@@ -134,12 +136,22 @@ func Setup(db *database.MongoDB, cfg *config.Config) *gin.Engine {
 	// another's, so the product service cannot be built without it.
 	productAccessService := service.NewClientProductAccessService(productAccessRepo, userRepo, productRepo)
 	productService := service.NewProductService(productRepo, storageSvc, productAccessService, productAccessRepo)
-	dashboardService := service.NewDashboardService(userRepo, familyMemberRepo, lifeInsuranceRepo, healthInsuranceRepo, generalInsuranceRepo, fixedDepositRepo, accessReqRepo)
-	if setter, ok := dashboardService.(interface {
-		SetImportedRepos(domain.ImportedPolicyRepository, domain.ImportedDepositRepository)
+	if setter, ok := lifeInsuranceService.(interface {
+		SetProductCatalog(domain.ProductRepository, domain.ClientProductAccessService)
 	}); ok {
-		setter.SetImportedRepos(importedPolicyRepo, importedDepositRepo)
+		setter.SetProductCatalog(productRepo, productAccessService)
 	}
+	if setter, ok := healthInsuranceService.(interface {
+		SetProductCatalog(domain.ProductRepository, domain.ClientProductAccessService)
+	}); ok {
+		setter.SetProductCatalog(productRepo, productAccessService)
+	}
+	if setter, ok := generalInsuranceService.(interface {
+		SetProductCatalog(domain.ProductRepository, domain.ClientProductAccessService)
+	}); ok {
+		setter.SetProductCatalog(productRepo, productAccessService)
+	}
+	dashboardService := service.NewDashboardService(userRepo, familyMemberRepo, lifeInsuranceRepo, healthInsuranceRepo, generalInsuranceRepo, fixedDepositRepo, accessReqRepo)
 	if setter, ok := dashboardService.(interface {
 		SetImportedRepos(domain.ImportedPolicyRepository, domain.ImportedDepositRepository)
 	}); ok {
@@ -155,7 +167,16 @@ func Setup(db *database.MongoDB, cfg *config.Config) *gin.Engine {
 	clientMapService := service.NewClientMapService(clientMapRepo, userRepo)
 	renewalService := service.NewRenewalService(renewalRepo, userRepo)
 	announcementService := service.NewAnnouncementService(announcementRepo, userRepo, storageSvc)
+	policyRequestService := service.NewPolicyRequestService(
+		policyRequestRepo, productRepo, userRepo, productAccessService,
+		lifeInsuranceRepo, healthInsuranceRepo, generalInsuranceRepo, fixedDepositRepo,
+	)
 	cronService := service.NewCronService(userRepo, userService, renewalService, emailSvc)
+	if setter, ok := cronService.(interface {
+		SetReminderLog(domain.ReminderLogRepository)
+	}); ok {
+		setter.SetReminderLog(reminderLogRepo)
+	}
 
 	// Initialize Handlers
 	userHandler := handler.NewUserHandler(userService, passResetService)
@@ -178,6 +199,7 @@ func Setup(db *database.MongoDB, cfg *config.Config) *gin.Engine {
 	renewalHandler := handler.NewRenewalHandler(renewalService)
 	announcementHandler := handler.NewAnnouncementHandler(announcementService)
 	productAccessHandler := handler.NewClientProductAccessHandler(productAccessService)
+	policyRequestHandler := handler.NewPolicyRequestHandler(policyRequestService)
 	cronHandler := handler.NewCronHandler(cronService, cfg)
 
 	// API v1 routes
@@ -269,6 +291,27 @@ func Setup(db *database.MongoDB, cfg *config.Config) *gin.Engine {
 			}
 		}
 
+		// The approval queue between the catalog and the policy book. A client asks to be put on a
+		// product; agency staff decide, and file the actual policy. Reading is open to every signed-in
+		// role because the service scopes it — a client to their own requests, a plain admin to their
+		// own agency — while deciding is staff-only and withdrawing is the client's own.
+		policyRequests := v1.Group("/policy-requests")
+		{
+			policyRequests.Use(middleware.RequireAuth(cfg, userRepo))
+
+			policyRequests.GET("", policyRequestHandler.List)
+			policyRequests.GET("/counts", policyRequestHandler.GetCounts)
+			policyRequests.POST("", policyRequestHandler.Submit)
+			policyRequests.PUT("/:id/cancel", policyRequestHandler.Cancel)
+
+			staffPolicyRequests := policyRequests.Group("")
+			staffPolicyRequests.Use(middleware.RequireRole(domain.RoleAdmin, domain.RoleSuperAdmin))
+			{
+				staffPolicyRequests.PUT("/:id/approve", policyRequestHandler.Approve)
+				staffPolicyRequests.PUT("/:id/reject", policyRequestHandler.Reject)
+			}
+		}
+
 		// Admin Account Management routes (Super Admin only)
 		admins := v1.Group("/admins")
 		{
@@ -331,21 +374,22 @@ func Setup(db *database.MongoDB, cfg *config.Config) *gin.Engine {
 			}
 		}
 
-		// General Insurance routes — viewing is open to all authenticated users; create/update/delete
-		// are strictly restricted to admin & super_admin (clients are read-only monitors).
+		// General Insurance routes — clients may add policies from allowed Super Admin catalog
+		// products and modify/delete only their own client-managed records; agency-managed
+		// records and admin listing endpoints remain restricted to agency staff.
 		generalInsurances := v1.Group("/general-insurances")
 		{
 			generalInsurances.Use(middleware.RequireAuth(cfg, userRepo))
 
+			generalInsurances.POST("", generalInsuranceHandler.AddInsurance)
 			generalInsurances.GET("", generalInsuranceHandler.GetMyInsurances)
 			generalInsurances.GET("/:id", generalInsuranceHandler.GetByID)
+			generalInsurances.PUT("/:id", generalInsuranceHandler.UpdateInsurance)
+			generalInsurances.DELETE("/:id", generalInsuranceHandler.DeleteInsurance)
 
 			adminInsurance := generalInsurances.Group("")
 			adminInsurance.Use(middleware.RequireRole("admin"))
 			{
-				adminInsurance.POST("", generalInsuranceHandler.AddInsurance)
-				adminInsurance.PUT("/:id", generalInsuranceHandler.UpdateInsurance)
-				adminInsurance.DELETE("/:id", generalInsuranceHandler.DeleteInsurance)
 				adminInsurance.GET("/all", generalInsuranceHandler.GetAllInsurancesAdmin)
 				adminInsurance.GET("/user/:userId", generalInsuranceHandler.GetInsurancesByUserIDAdmin)
 			}
@@ -370,23 +414,24 @@ func Setup(db *database.MongoDB, cfg *config.Config) *gin.Engine {
 			}
 		}
 
-		// Life Insurance routes — viewing is open to all authenticated users; modifications
-		// (create/update/delete/mark-paid) are restricted to admin & super_admin.
+		// Life Insurance routes — clients may add policies from allowed Super Admin catalog
+		// products and modify/delete/mark-paid only their own client-managed records; agency-managed
+		// records and admin listing endpoints remain restricted to agency staff.
 		lifeInsurances := v1.Group("/life-insurances")
 		{
 			lifeInsurances.Use(middleware.RequireAuth(cfg, userRepo))
 
+			lifeInsurances.POST("", lifeInsuranceHandler.CreatePolicy)
 			lifeInsurances.GET("", lifeInsuranceHandler.GetPolicies)
 			lifeInsurances.GET("/:id", lifeInsuranceHandler.GetByID)
+			lifeInsurances.PUT("/:id", lifeInsuranceHandler.UpdatePolicy)
+			lifeInsurances.DELETE("/:id", lifeInsuranceHandler.DeletePolicy)
+			lifeInsurances.POST("/:id/mark-paid", lifeInsuranceHandler.MarkPremiumPaid)
 
-			// Admin & Super Admin write routes
+			// Admin & Super Admin query routes
 			adminLifeInsurance := lifeInsurances.Group("")
 			adminLifeInsurance.Use(middleware.RequireRole("admin"))
 			{
-				adminLifeInsurance.POST("", lifeInsuranceHandler.CreatePolicy)
-				adminLifeInsurance.PUT("/:id", lifeInsuranceHandler.UpdatePolicy)
-				adminLifeInsurance.DELETE("/:id", lifeInsuranceHandler.DeletePolicy)
-				adminLifeInsurance.POST("/:id/mark-paid", lifeInsuranceHandler.MarkPremiumPaid)
 				adminLifeInsurance.GET("/user/:userId", lifeInsuranceHandler.GetPoliciesByUserIDAdmin)
 			}
 		}
@@ -411,23 +456,24 @@ func Setup(db *database.MongoDB, cfg *config.Config) *gin.Engine {
 			}
 		}
 
-		// Health Insurance routes — viewing is open to all authenticated users; modifications
-		// (create/update/delete/mark-paid) are restricted to admin & super_admin.
+		// Health Insurance routes — clients may add policies from allowed Super Admin catalog
+		// products and modify/delete/mark-paid only their own client-managed records; agency-managed
+		// records and admin listing endpoints remain restricted to agency staff.
 		healthInsurances := v1.Group("/health-insurances")
 		{
 			healthInsurances.Use(middleware.RequireAuth(cfg, userRepo))
 
+			healthInsurances.POST("", healthInsuranceHandler.CreatePolicy)
 			healthInsurances.GET("", healthInsuranceHandler.GetPolicies)
 			healthInsurances.GET("/:id", healthInsuranceHandler.GetByID)
+			healthInsurances.PUT("/:id", healthInsuranceHandler.UpdatePolicy)
+			healthInsurances.DELETE("/:id", healthInsuranceHandler.DeletePolicy)
+			healthInsurances.POST("/:id/mark-paid", healthInsuranceHandler.MarkPremiumPaid)
 
-			// Admin & Super Admin write routes
+			// Admin & Super Admin query routes
 			adminHealthInsurance := healthInsurances.Group("")
 			adminHealthInsurance.Use(middleware.RequireRole("admin"))
 			{
-				adminHealthInsurance.POST("", healthInsuranceHandler.CreatePolicy)
-				adminHealthInsurance.PUT("/:id", healthInsuranceHandler.UpdatePolicy)
-				adminHealthInsurance.DELETE("/:id", healthInsuranceHandler.DeletePolicy)
-				adminHealthInsurance.POST("/:id/mark-paid", healthInsuranceHandler.MarkPremiumPaid)
 				adminHealthInsurance.GET("/user/:userId", healthInsuranceHandler.GetPoliciesByUserIDAdmin)
 			}
 		}

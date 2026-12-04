@@ -33,6 +33,8 @@ type Product struct {
 	ID               bson.ObjectID `bson:"_id,omitempty" json:"id"`
 	Name             string        `bson:"name" json:"name"`
 	Category         string        `bson:"category" json:"category"`
+	CompanyName      string        `bson:"company_name,omitempty" json:"company_name,omitempty"`
+	PlanCode         string        `bson:"plan_code,omitempty" json:"plan_code,omitempty"`
 	Description      string        `bson:"description" json:"description"`
 	KeyBenefits      []string      `bson:"key_benefits" json:"key_benefits"`
 	BrochureURL      string        `bson:"brochure_url,omitempty" json:"brochure_url,omitempty"`
@@ -48,6 +50,8 @@ type Product struct {
 type CreateProductDTO struct {
 	Name        string   `json:"name" form:"name" binding:"required"`
 	Category    string   `json:"category" form:"category" binding:"required,oneof=Life Health General FD MutualFund"`
+	CompanyName string   `json:"company_name,omitempty" form:"company_name"`
+	PlanCode    string   `json:"plan_code,omitempty" form:"plan_code"`
 	Description string   `json:"description" form:"description"`
 	KeyBenefits []string `json:"key_benefits,omitempty"`
 	IsActive    *bool    `json:"is_active,omitempty"` // nil defaults to true (published) on create
@@ -59,6 +63,8 @@ type CreateProductDTO struct {
 type UpdateProductDTO struct {
 	Name        *string   `json:"name,omitempty" form:"name"`
 	Category    *string   `json:"category,omitempty" form:"category" binding:"omitempty,oneof=Life Health General FD MutualFund"`
+	CompanyName *string   `json:"company_name,omitempty" form:"company_name"`
+	PlanCode    *string   `json:"plan_code,omitempty" form:"plan_code"`
 	Description *string   `json:"description,omitempty" form:"description"`
 	KeyBenefits *[]string `json:"key_benefits,omitempty"`
 	IsActive    *bool     `json:"is_active,omitempty"`

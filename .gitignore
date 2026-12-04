@@ -40,3 +40,5 @@ generated/prisma/
 skills-lock.json
 .claude/
 .windsurf/
+# Compiled server binary — Render builds from source, so it has no business in the repo
+server

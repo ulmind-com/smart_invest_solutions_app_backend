@@ -48,12 +48,16 @@ func (h *RenewalHandler) GetRenewals(c *gin.Context) {
 	limit, _ := strconv.ParseInt(c.DefaultQuery("limit", "50"), 10, 64)
 
 	result, err := h.renewalService.GetRenewals(c.Request.Context(), claims.Role, claims.UserID.Hex(), domain.RenewalQuery{
-		AgencyID: c.Query("agency_id"),
-		Kind:     c.Query("kind"),
-		Window:   c.Query("window"),
-		Search:   c.Query("q"),
-		Page:     page,
-		Limit:    limit,
+		AgencyID:    c.Query("agency_id"),
+		Kind:        c.Query("kind"),
+		Window:      c.Query("window"),
+		Status:      c.Query("status"),
+		ManagedBy:   c.Query("managed_by"),
+		PaymentMode: c.Query("payment_mode"),
+		Sort:        c.Query("sort"),
+		Search:      c.Query("q"),
+		Page:        page,
+		Limit:       limit,
 	})
 	if err != nil {
 		response.Error(c, http.StatusInternalServerError, err.Error())

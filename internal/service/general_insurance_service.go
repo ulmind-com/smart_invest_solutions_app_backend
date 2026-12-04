@@ -10,8 +10,10 @@ import (
 )
 
 type generalInsuranceService struct {
-	repo     domain.GeneralInsuranceRepository
-	userRepo domain.UserRepository
+	repo             domain.GeneralInsuranceRepository
+	userRepo         domain.UserRepository
+	productRepo      domain.ProductRepository
+	productAccessSvc domain.ClientProductAccessService
 }
 
 // NewGeneralInsuranceService creates a new instance of GeneralInsuranceService.
@@ -20,6 +22,13 @@ func NewGeneralInsuranceService(repo domain.GeneralInsuranceRepository, userRepo
 		repo:     repo,
 		userRepo: userRepo,
 	}
+}
+
+// SetProductCatalog wires the catalog repository & access rules so client policy creation can
+// require and validate a Super Admin-created product.
+func (s *generalInsuranceService) SetProductCatalog(productRepo domain.ProductRepository, productAccessSvc domain.ClientProductAccessService) {
+	s.productRepo = productRepo
+	s.productAccessSvc = productAccessSvc
 }
 
 // AddInsurance creates a new general insurance policy record.
@@ -54,6 +63,26 @@ func (s *generalInsuranceService) AddInsurance(ctx context.Context, requesterRol
 		return nil, err
 	}
 
+	product, err := resolveCatalogProductForPolicy(
+		ctx, s.productRepo, s.productAccessSvc,
+		requesterRole, requesterID, dto.ProductID, domain.ProductCategoryGeneral,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	companyName := strings.TrimSpace(dto.CompanyName)
+	var productID *bson.ObjectID
+	var productName string
+	if product != nil {
+		idCopy := product.ID
+		productID = &idCopy
+		productName = product.Name
+		if strings.TrimSpace(product.CompanyName) != "" && (!isAgencyStaff(requesterRole) || companyName == "") {
+			companyName = strings.TrimSpace(product.CompanyName)
+		}
+	}
+
 	// The advisor shown on a motor policy is the admin of the client's own agency (never a
 	// hard-coded person or number). An explicit value from the form still wins.
 	advisorName := strings.TrimSpace(dto.AdvisorName)
@@ -70,10 +99,12 @@ func (s *generalInsuranceService) AddInsurance(ctx context.Context, requesterRol
 
 	policy := &domain.GeneralInsurance{
 		UserID:         userID,
+		ProductID:      productID,
+		ProductName:    productName,
 		VehicleNo:      strings.ToUpper(strings.TrimSpace(dto.VehicleNo)),
 		PolicyNo:       strings.TrimSpace(dto.PolicyNo),
 		DateOfExpiry:   expiry,
-		CompanyName:    strings.TrimSpace(dto.CompanyName),
+		CompanyName:    companyName,
 		AdvisorName:    advisorName,
 		AdvisorContact: advisorContact,
 		ManagedBy:      domain.ManagedByForRole(requesterRole),
@@ -274,7 +305,7 @@ func (s *generalInsuranceService) DeleteAllByUserID(ctx context.Context, userIDS
 // Super Admin see at a glance which client holds which policy, vehicle, expiry date, and insurer.
 // A plain admin only ever sees policies belonging to their own agency's clients; super_admin sees
 // every agency (see resolveCallerAgencyID / canAccessAgencyScopedRecord in user_service.go).
-func (s *generalInsuranceService) GetAllInsurancesAdmin(ctx context.Context, requesterRole, requesterID string, page, limit int64, agencyID string) ([]*domain.GeneralInsuranceWithCustomer, int64, error) {
+func (s *generalInsuranceService) GetAllInsurancesAdmin(ctx context.Context, requesterRole, requesterID string, page, limit int64, agencyID, search string) ([]*domain.GeneralInsuranceWithCustomer, int64, error) {
 	if page < 1 {
 		page = 1
 	}
@@ -289,5 +320,5 @@ func (s *generalInsuranceService) GetAllInsurancesAdmin(ctx context.Context, req
 		return []*domain.GeneralInsuranceWithCustomer{}, 0, nil
 	}
 
-	return s.repo.FindAllAdmin(ctx, page, limit, agencyFilter)
+	return s.repo.FindAllAdmin(ctx, page, limit, agencyFilter, strings.TrimSpace(search))
 }
