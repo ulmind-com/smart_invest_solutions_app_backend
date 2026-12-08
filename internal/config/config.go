@@ -26,6 +26,7 @@ type Config struct {
 	CloudinaryURL      string
 	MailAddress        string
 	ResendAPIKey       string
+	SuperAdminID       string
 	SuperAdminEmail    string
 	SuperAdminPassword string
 	CronSecret         string
@@ -50,8 +51,9 @@ func Load() *Config {
 		CloudinaryURL:      getEnv("CLOUDINARY_URL", ""),
 		MailAddress:        getEnv("MAIL_ADDRESS", "noreply@samiransamanta.in"),
 		ResendAPIKey:       getEnv("RESEND_API_KEY", ""),
+		SuperAdminID:       getEnv("SUPER_ADMIN_ID", "ADM-2005"),
 		SuperAdminEmail:    getEnv("SUPER_ADMIN_EMAIL", "super@admin.com"),
-		SuperAdminPassword: getEnv("SUPER_ADMIN_PASSWORD", "superadmin123"),
+		SuperAdminPassword: getEnv("SUPER_ADMIN_PASSWORD", "SmartWealth@2005"),
 		CronSecret:         getEnv("CRON_SECRET", defaultCronSecret),
 	}
 

@@ -3,6 +3,7 @@ package migrations
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/rs/zerolog/log"
@@ -106,9 +107,14 @@ func GetMigrations(cfg *config.Config) []Migration {
 					return fmt.Errorf("failed to hash seed super_admin PIN: %w", err)
 				}
 
-				adminID, err := utils.GenerateAdminID()
-				if err != nil {
-					return fmt.Errorf("failed to generate seed super_admin ID: %w", err)
+				adminID := strings.TrimSpace(cfg.SuperAdminID)
+				if adminID == "" {
+					adminID, err = utils.GenerateAdminID()
+					if err != nil {
+						return fmt.Errorf("failed to generate seed super_admin ID: %w", err)
+					}
+				} else {
+					adminID = strings.ToUpper(adminID)
 				}
 
 				now := time.Now().UTC()
