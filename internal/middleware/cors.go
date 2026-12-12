@@ -1,11 +1,47 @@
 package middleware
 
 import (
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/rs/zerolog/log"
 )
+
+// sensitiveQueryKeys are query parameters whose values must never reach the logs. /cron/run accepts
+// its secret as ?secret= or ?key= for schedulers that cannot send a header, and the host keeps log
+// history — so the value is masked rather than written out with the request line.
+var sensitiveQueryKeys = map[string]bool{
+	"secret":       true,
+	"key":          true,
+	"token":        true,
+	"access_token": true,
+	"api_key":      true,
+	"apikey":       true,
+	"password":     true,
+	"pin":          true,
+	"otp":          true,
+}
+
+// redactQuery returns raw with the values of sensitive parameters replaced. A query that will not
+// parse is dropped whole rather than logged as-is, since it cannot be inspected for secrets.
+func redactQuery(raw string) string {
+	values, err := url.ParseQuery(raw)
+	if err != nil {
+		return "<unparsable-query-redacted>"
+	}
+	for k, vs := range values {
+		if !sensitiveQueryKeys[strings.ToLower(k)] {
+			continue
+		}
+		for i := range vs {
+			vs[i] = "redacted"
+		}
+		values[k] = vs
+	}
+	return values.Encode()
+}
 
 // CORS returns a middleware that handles Cross-Origin Resource Sharing.
 func CORS() gin.HandlerFunc {
@@ -37,7 +73,7 @@ func RequestLogger() gin.HandlerFunc {
 		latency := time.Since(start)
 
 		if raw != "" {
-			path = path + "?" + raw
+			path = path + "?" + redactQuery(raw)
 		}
 
 		log.Info().

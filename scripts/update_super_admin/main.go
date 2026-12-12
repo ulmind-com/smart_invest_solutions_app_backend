@@ -23,8 +23,9 @@ func main() {
 		newPassword string
 		email       string
 	)
-	flag.StringVar(&newAdminID, "admin-id", "ADM-2005", "Target Super Admin ID")
-	flag.StringVar(&newPassword, "password", "SmartWealth@2005", "Target Super Admin password")
+	// No defaults. A default password on this flag is a password committed to the repository.
+	flag.StringVar(&newAdminID, "admin-id", "", "Target Super Admin ID (required)")
+	flag.StringVar(&newPassword, "password", "", "New Super Admin password (required, min 12 chars)")
 	flag.StringVar(&email, "email", "", "Optional Super Admin email filter (defaults to single super_admin in DB)")
 	flag.Parse()
 
@@ -50,8 +51,9 @@ func main() {
 	if newAdminID == "" {
 		log.Fatal("admin-id cannot be empty")
 	}
-	if len(newPassword) < 6 {
-		log.Fatal("password must be at least 6 characters")
+	// This account can reach every client's money, so it does not get the client password floor.
+	if len(newPassword) < 12 {
+		log.Fatal("-password is required and must be at least 12 characters")
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

@@ -87,7 +87,15 @@ func GetMigrations(cfg *config.Config) []Migration {
 			Up: func(ctx context.Context, db *mongo.Database) error {
 				collection := db.Collection("users")
 
-				existing := collection.FindOne(ctx, bson.M{"email": cfg.SuperAdminEmail})
+				// Seeding needs credentials from the deployment. Without them there is nothing safe to
+				// create, so this skips instead of inserting an account whose password is in the source.
+				seedEmail := strings.ToLower(strings.TrimSpace(cfg.SuperAdminEmail))
+				if seedEmail == "" || cfg.SuperAdminPassword == "" {
+					log.Info().Msg("SUPER_ADMIN_EMAIL/SUPER_ADMIN_PASSWORD not configured — skipping super_admin seed")
+					return nil
+				}
+
+				existing := collection.FindOne(ctx, bson.M{"email": seedEmail})
 				if existing.Err() == nil {
 					log.Info().Msg("Seed super_admin already exists, skipping")
 					return nil
@@ -120,7 +128,7 @@ func GetMigrations(cfg *config.Config) []Migration {
 				now := time.Now().UTC()
 				superAdmin := domain.User{
 					Name:      "Super Admin",
-					Email:     cfg.SuperAdminEmail,
+					Email:     seedEmail,
 					Password:  string(hashedPassword),
 					PIN:       string(hashedPIN),
 					Role:      domain.RoleSuperAdmin,
@@ -139,7 +147,9 @@ func GetMigrations(cfg *config.Config) []Migration {
 					return fmt.Errorf("failed to seed super_admin: %w", err)
 				}
 
-				log.Warn().Str("admin_id", adminID).Str("pin", pin).Msg("Seed super_admin created successfully — record this PIN now, it cannot be retrieved again")
+				// The PIN is not logged. It signs in on its own, and the host keeps log history long
+				// after anyone has read it. Sign in with the configured password, then set a PIN in-app.
+				log.Warn().Str("admin_id", adminID).Msg("Seed super_admin created — sign in with the configured password, then set a PIN from the app")
 				return nil
 			},
 		},
@@ -183,11 +193,12 @@ func GetMigrations(cfg *config.Config) []Migration {
 						return fmt.Errorf("failed to backfill PIN for %s: %w", account.Email, err)
 					}
 
+					// Again, the value stays out of the logs: the admin signs in with their password and
+					// sets their own PIN from the app, which needs no one to read it off a log line.
 					log.Warn().
 						Str("email", account.Email).
 						Str("admin_id", account.AdminID).
-						Str("pin", pin).
-						Msg("Backfilled a new PIN for an existing admin account that had none — record this PIN now and have the admin change it after logging in")
+						Msg("Backfilled a PIN for an admin account that had none — the value is not logged; the admin signs in with their password and sets a PIN from the app")
 				}
 
 				return nil

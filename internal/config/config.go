@@ -42,27 +42,29 @@ func Load() *Config {
 	}
 
 	cfg := &Config{
-		MongoDBURI:         getEnv("MONGODB_URI", "mongodb://localhost:27017"),
-		DBName:             getEnv("DB_NAME", "smart_invest_solutions"),
-		Port:               getEnv("PORT", "8080"),
-		Env:                getEnv("ENV", "development"),
-		JWTSecret:          getEnv("JWT_SECRET", defaultJWTSecret),
-		JWTExpiryHours:     getEnv("JWT_EXPIRY_HOURS", "24"),
-		CloudinaryURL:      getEnv("CLOUDINARY_URL", ""),
-		MailAddress:        getEnv("MAIL_ADDRESS", "noreply@samiransamanta.in"),
-		ResendAPIKey:       getEnv("RESEND_API_KEY", ""),
-		SuperAdminID:       getEnv("SUPER_ADMIN_ID", "ADM-2005"),
-		SuperAdminEmail:    getEnv("SUPER_ADMIN_EMAIL", "super@admin.com"),
-		SuperAdminPassword: getEnv("SUPER_ADMIN_PASSWORD", "SmartWealth@2005"),
+		MongoDBURI:     getEnv("MONGODB_URI", "mongodb://localhost:27017"),
+		DBName:         getEnv("DB_NAME", "smart_invest_solutions"),
+		Port:           getEnv("PORT", "8080"),
+		Env:            getEnv("ENV", "development"),
+		JWTSecret:      getEnv("JWT_SECRET", defaultJWTSecret),
+		JWTExpiryHours: getEnv("JWT_EXPIRY_HOURS", "24"),
+		CloudinaryURL:  getEnv("CLOUDINARY_URL", ""),
+		MailAddress:    getEnv("MAIL_ADDRESS", "noreply@samiransamanta.in"),
+		ResendAPIKey:   getEnv("RESEND_API_KEY", ""),
+		// Never defaulted. A built-in super admin password is a password every reader of this
+		// repository knows, and the super admin is the one account that can reach every client's
+		// money. The account lives in the database; these values only ever seed a new deployment.
+		SuperAdminID:       getEnv("SUPER_ADMIN_ID", ""),
+		SuperAdminEmail:    getEnv("SUPER_ADMIN_EMAIL", ""),
+		SuperAdminPassword: getEnv("SUPER_ADMIN_PASSWORD", ""),
 		CronSecret:         getEnv("CRON_SECRET", defaultCronSecret),
 	}
 
 	if cfg.IsProduction() {
-		if _, ok := os.LookupEnv("SUPER_ADMIN_EMAIL"); !ok {
-			log.Println("WARNING: SUPER_ADMIN_EMAIL not set in production — falling back to the default seed email. Set it and rotate the account after first login.")
-		}
-		if _, ok := os.LookupEnv("SUPER_ADMIN_PASSWORD"); !ok {
-			log.Println("WARNING: SUPER_ADMIN_PASSWORD not set in production — falling back to the default seed password. Set it and rotate the account after first login.")
+		// Nothing configured means nothing to seed, and the seed migration skips. That is the normal
+		// state once the account exists, so it is worth stating rather than warning about.
+		if cfg.SuperAdminEmail == "" || cfg.SuperAdminPassword == "" {
+			log.Println("INFO: SUPER_ADMIN_EMAIL/SUPER_ADMIN_PASSWORD not set — super_admin seeding is skipped (expected once the account exists).")
 		}
 		// The placeholder is in the public source, and /cron/run sends client email and mutates
 		// account state — so accepting it in production would let anyone trigger both. The secret is
