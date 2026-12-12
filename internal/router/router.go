@@ -61,16 +61,23 @@ func Setup(db *database.MongoDB, cfg *config.Config) *gin.Engine {
 	router.GET("/", rootHandler)
 	router.HEAD("/", rootHandler)
 
-	// Swagger Documentation UI — visit /swagger/index.html
-	url := ginSwagger.URL("/swagger/doc.json")
-	router.GET("/swagger/*any", ginSwagger.WrapHandler(swaggerFiles.Handler, url))
-	router.HEAD("/swagger/*any", ginSwagger.WrapHandler(swaggerFiles.Handler, url))
-	router.GET("/swagger", func(c *gin.Context) {
-		c.Redirect(http.StatusMovedPermanently, "/swagger/index.html")
-	})
-	router.HEAD("/swagger", func(c *gin.Context) {
-		c.Redirect(http.StatusMovedPermanently, "/swagger/index.html")
-	})
+	// Swagger Documentation UI — visit /swagger/index.html. Development only.
+	//
+	// The spec names every route, its parameters and its role requirements, including the admin and
+	// super admin ones. Served publicly it is a map of the whole attack surface handed to anyone who
+	// asks, which is worth avoiding on a platform holding clients' policies and premiums. The route
+	// is therefore not registered in production at all, so it 404s rather than existing unlisted.
+	if !cfg.IsProduction() {
+		url := ginSwagger.URL("/swagger/doc.json")
+		router.GET("/swagger/*any", ginSwagger.WrapHandler(swaggerFiles.Handler, url))
+		router.HEAD("/swagger/*any", ginSwagger.WrapHandler(swaggerFiles.Handler, url))
+		router.GET("/swagger", func(c *gin.Context) {
+			c.Redirect(http.StatusMovedPermanently, "/swagger/index.html")
+		})
+		router.HEAD("/swagger", func(c *gin.Context) {
+			c.Redirect(http.StatusMovedPermanently, "/swagger/index.html")
+		})
+	}
 
 	// Initialize Email & Storage services
 	emailSvc := email.NewResendService(cfg)
