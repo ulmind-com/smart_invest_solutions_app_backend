@@ -299,7 +299,34 @@ func GetMigrations(cfg *config.Config) []Migration {
 			Description: "Index the policy request queue, and stop a client queueing one product twice",
 			Up:          indexPolicyRequests,
 		},
+		{
+			Version:     14,
+			Description: "Index the advisor/admin application queue, one open application per email",
+			Up:          indexAdminAccessRequests,
+		},
 	}
+}
+
+// indexAdminAccessRequests prepares the collection behind the advisor/admin application queue.
+//
+// The super admin reads it by status, newest first, which the compound index serves directly. The
+// unique index on the email address is the rule that matters: it is what stops one applicant filing
+// the same application over and over, which a public form invites. It is enforced here rather than
+// only in the service because a check-then-insert in application code cannot see a second submission
+// arriving at the same instant. Unlike the policy queue's index this one is not partial — one
+// application per email, whatever became of it, since a fresh attempt rewrites the existing row in
+// place (see Resubmit) instead of adding another.
+func indexAdminAccessRequests(ctx context.Context, db *mongo.Database) error {
+	_, err := db.Collection("admin_access_requests").Indexes().CreateMany(ctx, []mongo.IndexModel{
+		{
+			Keys:    bson.D{{Key: "email", Value: 1}},
+			Options: options.Index().SetName("one_application_per_email").SetUnique(true),
+		},
+		{
+			Keys: bson.D{{Key: "status", Value: 1}, {Key: "created_at", Value: -1}},
+		},
+	})
+	return err
 }
 
 // indexPolicyRequests prepares the collection behind the catalog-to-policy approval queue.

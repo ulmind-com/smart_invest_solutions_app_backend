@@ -86,6 +86,7 @@ func Setup(db *database.MongoDB, cfg *config.Config) *gin.Engine {
 	// Initialize Repositories
 	userRepo := repository.NewUserRepository(db.Database)
 	accessReqRepo := repository.NewAccessRequestRepository(db.Database)
+	adminAccessReqRepo := repository.NewAdminAccessRequestRepository(db.Database)
 	passResetRepo := repository.NewPasswordResetRepository(db.Database)
 	familyMemberRepo := repository.NewFamilyMemberRepository(db.Database)
 	generalInsuranceRepo := repository.NewGeneralInsuranceRepository(db.Database)
@@ -127,6 +128,7 @@ func Setup(db *database.MongoDB, cfg *config.Config) *gin.Engine {
 	userService := userSvcConcrete
 
 	accessReqService := service.NewAccessRequestService(accessReqRepo, userRepo, userService, emailSvc, referralRepo)
+	adminAccessReqService := service.NewAdminAccessRequestService(adminAccessReqRepo, userRepo)
 	passResetService := service.NewPasswordResetService(passResetRepo, userRepo, emailSvc)
 	emailVerifService := service.NewEmailVerificationService(emailVerifRepo, userRepo, accessReqRepo, emailSvc)
 	familyMemberService := service.NewFamilyMemberService(familyMemberRepo, userRepo, lifeInsuranceRepo, healthInsuranceRepo, fixedDepositRepo)
@@ -188,6 +190,7 @@ func Setup(db *database.MongoDB, cfg *config.Config) *gin.Engine {
 	// Initialize Handlers
 	userHandler := handler.NewUserHandler(userService, passResetService)
 	accessReqHandler := handler.NewAccessRequestHandler(accessReqService)
+	adminAccessReqHandler := handler.NewAdminAccessRequestHandler(adminAccessReqService)
 	emailVerifHandler := handler.NewEmailVerificationHandler(emailVerifService)
 	familyMemberHandler := handler.NewFamilyMemberHandler(familyMemberService)
 	generalInsuranceHandler := handler.NewGeneralInsuranceHandler(generalInsuranceService)
@@ -359,6 +362,32 @@ func Setup(db *database.MongoDB, cfg *config.Config) *gin.Engine {
 				adminReqs.GET("/:id", accessReqHandler.GetRequestByID)
 				adminReqs.POST("/:id/approve", accessReqHandler.ApproveRequest)
 				adminReqs.POST("/:id/reject", accessReqHandler.RejectRequest)
+			}
+		}
+
+		// Advisor / admin applications.
+		//
+		// Kept apart from /access-requests in every way that matters: the queue is super-admin only,
+		// and deciding an application creates nothing — no account, no Admin ID, no password, no PIN,
+		// no credentials email. A super admin who takes an applicant on creates the account by hand
+		// from Manage Admins. See AdminAccessRequestService for why staff access is never originated
+		// by a public form, however well guarded the approval behind it is.
+		adminAccessReqs := v1.Group("/admin-access-requests")
+		{
+			// Public, and held tighter than the client form: an agency takes on a handful of staff,
+			// so there is no legitimate reason for this to be called often from one address.
+			adminAccessReqs.POST("", middleware.RateLimit(5, time.Minute), adminAccessReqHandler.Submit)
+
+			superAdminAccessReqs := adminAccessReqs.Group("")
+			superAdminAccessReqs.Use(middleware.RequireAuth(cfg, userRepo))
+			superAdminAccessReqs.Use(middleware.RequireRole(domain.RoleSuperAdmin))
+			{
+				superAdminAccessReqs.GET("", adminAccessReqHandler.List)
+				superAdminAccessReqs.GET("/counts", adminAccessReqHandler.GetCounts)
+				superAdminAccessReqs.GET("/:id", adminAccessReqHandler.GetByID)
+				superAdminAccessReqs.PUT("/:id/review", adminAccessReqHandler.MarkReviewed)
+				superAdminAccessReqs.PUT("/:id/reject", adminAccessReqHandler.Reject)
+				superAdminAccessReqs.DELETE("/:id", adminAccessReqHandler.Delete)
 			}
 		}
 

@@ -40,7 +40,7 @@ func TestSetupRegistersRoutesWithoutConflicts(t *testing.T) {
 		"GET /api/v1/referrals/summary":                  false,
 		"POST /api/v1/agency/sync/postal-report":         false,
 		"POST /api/v1/agency/sync/commission-report":     false,
-		"POST /api/v1/agency/clients/:id/link-records":    false,
+		"POST /api/v1/agency/clients/:id/link-records":   false,
 		"GET /api/v1/agency/imported-deposits":           false,
 		"POST /api/v1/agency/imported-deposits/:id/link": false,
 		"GET /api/v1/users/me/advisor":                   false,
@@ -58,6 +58,13 @@ func TestSetupRegistersRoutesWithoutConflicts(t *testing.T) {
 		"GET /api/v1/cron/health":                        false,
 		"POST /api/v1/cron/run":                          false,
 		"GET /api/v1/cron/run":                           false,
+		"POST /api/v1/admin-access-requests":             false,
+		"GET /api/v1/admin-access-requests":              false,
+		"GET /api/v1/admin-access-requests/counts":       false,
+		"GET /api/v1/admin-access-requests/:id":          false,
+		"PUT /api/v1/admin-access-requests/:id/review":   false,
+		"PUT /api/v1/admin-access-requests/:id/reject":   false,
+		"DELETE /api/v1/admin-access-requests/:id":       false,
 	}
 	for _, route := range r.Routes() {
 		key := route.Method + " " + route.Path
