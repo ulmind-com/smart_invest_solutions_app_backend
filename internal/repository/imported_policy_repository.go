@@ -93,6 +93,64 @@ func (r *importedPolicyRepository) BulkUpsertFromSync(ctx context.Context, recor
 	return result.UpsertedCount, nil
 }
 
+// InsertNewOnly creates rows for policy numbers this agency has never seen, and leaves every row
+// that already exists exactly as it is.
+//
+// The whole update document is $setOnInsert, which is what makes that true: if the row turns up
+// between the caller's read and this write — a due list uploading at the same moment, the same
+// voucher sent twice — the upsert matches it and sets nothing. A commission voucher knows less
+// than a due list (no Mode, no Term, no FUP), so an ordinary $set here would blank good fields,
+// and re-sending last month's bill would undo this month's due list.
+func (r *importedPolicyRepository) InsertNewOnly(ctx context.Context, records []*domain.ImportedPolicy) (int64, error) {
+	if len(records) == 0 {
+		return 0, nil
+	}
+
+	now := time.Now().UTC()
+	models := make([]mongo.WriteModel, 0, len(records))
+
+	for _, rec := range records {
+		models = append(models, mongo.NewUpdateOneModel().
+			SetFilter(bson.M{"agency_id": rec.AgencyID, "policy_no": rec.PolicyNo}).
+			SetUpdate(bson.M{"$setOnInsert": bson.M{
+				"agency_id":            rec.AgencyID,
+				"policy_no":            rec.PolicyNo,
+				"assured_name":         rec.AssuredName,
+				"doc":                  rec.DOC,
+				"plan_code":            rec.PlanCode,
+				"term":                 rec.Term,
+				"mode":                 rec.Mode,
+				"fup":                  rec.FUP,
+				"flag":                 rec.Flag,
+				"installment_premium":  rec.InstallmentPremium,
+				"due_count":            rec.DueCount,
+				"total_premium":        rec.TotalPremium,
+				"estimated_commission": rec.EstimatedCommission,
+				"next_due_date":        rec.NextDueDate,
+				"agent_code":           rec.AgentCode,
+				"due_month":            rec.DueMonth,
+				"source":               rec.Source,
+				"first_seen_at":        now,
+				"last_synced_at":       now,
+				"created_at":           now,
+				"updated_at":           now,
+			}}).
+			SetUpsert(true))
+	}
+
+	result, err := r.collection.BulkWrite(ctx, models, options.BulkWrite().SetOrdered(false))
+	if err != nil {
+		// Writes are unordered, so a duplicate-key collision on one policy number leaves the rest
+		// inserted. The count is what the caller reports, so it is returned alongside the error.
+		if result != nil {
+			return result.UpsertedCount, fmt.Errorf("failed to store some new policies: %w", err)
+		}
+		return 0, fmt.Errorf("failed to store new policies: %w", err)
+	}
+
+	return result.UpsertedCount, nil
+}
+
 // linkStageFor builds the pipeline stages that decide, live, whether an inbox row is already held
 // by a client of this agency. Nothing about link state is stored on the row itself, so a policy
 // created by hand, deleted, or moved between clients is reflected the moment it happens.

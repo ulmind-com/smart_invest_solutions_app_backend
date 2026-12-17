@@ -117,12 +117,16 @@ type UpdateLifeInsuranceDTO struct {
 	FamilyMemberID *string `json:"family_member_id,omitempty"`
 	CompanyName    *string `json:"company_name,omitempty"`
 
-	PolicyNo     *string    `json:"policy_no,omitempty"`
-	PlanName     *string    `json:"plan_name,omitempty"`
-	NomineeName  *string    `json:"nominee_name,omitempty"`
-	SumAssured   *float64   `json:"sum_assured,omitempty" binding:"omitempty,gt=0"`
-	Term         *int       `json:"term,omitempty" binding:"omitempty,gt=0"`
-	PPT          *int       `json:"ppt,omitempty" binding:"omitempty,gt=0"`
+	PolicyNo    *string `json:"policy_no,omitempty"`
+	PlanName    *string `json:"plan_name,omitempty"`
+	NomineeName *string `json:"nominee_name,omitempty"`
+	// gte=0, not gt=0. A policy linked from a PDF carries no sum assured, no premium-paying term
+	// and sometimes no term at all, and the agent has to be able to save the nominee or the plan
+	// name on such a record without being forced to invent the figures they do not have yet.
+	// Clearing a figure back to blank is likewise a legitimate correction of a wrong one.
+	SumAssured   *float64   `json:"sum_assured,omitempty" binding:"omitempty,gte=0"`
+	Term         *int       `json:"term,omitempty" binding:"omitempty,gte=0"`
+	PPT          *int       `json:"ppt,omitempty" binding:"omitempty,gte=0"`
 	DOC          *time.Time `json:"doc,omitempty"`
 	MaturityDate *time.Time `json:"maturity_date,omitempty"`
 

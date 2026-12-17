@@ -370,7 +370,9 @@ func (s *lifeInsuranceService) UpdatePolicy(ctx context.Context, requesterRole, 
 	if dto.MaturityDate != nil {
 		maturityDate = *dto.MaturityDate
 	}
-	if !doc.Before(maturityDate) {
+	// Only a real ordering can be wrong. A policy linked from a PDF may have neither date yet, and
+	// refusing that edit would leave the agent unable to fill in anything else on the record.
+	if !doc.IsZero() && !maturityDate.IsZero() && !doc.Before(maturityDate) {
 		return nil, fmt.Errorf("date of commencement must be before the maturity date")
 	}
 	term := existing.PolicyDetails.Term
@@ -381,7 +383,8 @@ func (s *lifeInsuranceService) UpdatePolicy(ctx context.Context, requesterRole, 
 	if dto.PPT != nil {
 		ppt = *dto.PPT
 	}
-	if ppt > term {
+	// Same reasoning: a blank term is not a term of zero years that every PPT exceeds.
+	if ppt > 0 && term > 0 && ppt > term {
 		return nil, fmt.Errorf("premium paying term (%d years) cannot be longer than the policy term (%d years)", ppt, term)
 	}
 

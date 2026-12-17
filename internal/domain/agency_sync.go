@@ -86,16 +86,19 @@ type CommissionReportHeader struct {
 
 // CommissionSyncResultDTO summarises the processing of an LIC Commission Bill (Annexure-A).
 type CommissionSyncResultDTO struct {
-	AgentCode               string                    `json:"agent_code,omitempty"`
-	AgentName               string                    `json:"agent_name,omitempty"`
-	BranchCode              string                    `json:"branch_code,omitempty"`
-	BatchMonth              string                    `json:"batch_month,omitempty"`
-	VoucherProcessedOn      string                    `json:"voucher_processed_on,omitempty"`
-	TotalEntriesInPDF       int                       `json:"total_entries_in_pdf"`
-	DistinctPoliciesInPDF   int                       `json:"distinct_policies_in_pdf"`
-	SuccessfullyUpdatedInDB int                       `json:"successfully_updated_in_db"`
-	AlreadyCurrent          int                       `json:"already_current"`
-	UnmappedPoliciesCount   int                       `json:"unmapped_policies_count"`
+	AgentCode               string `json:"agent_code,omitempty"`
+	AgentName               string `json:"agent_name,omitempty"`
+	BranchCode              string `json:"branch_code,omitempty"`
+	BatchMonth              string `json:"batch_month,omitempty"`
+	VoucherProcessedOn      string `json:"voucher_processed_on,omitempty"`
+	TotalEntriesInPDF       int    `json:"total_entries_in_pdf"`
+	DistinctPoliciesInPDF   int    `json:"distinct_policies_in_pdf"`
+	SuccessfullyUpdatedInDB int    `json:"successfully_updated_in_db"`
+	AlreadyCurrent          int    `json:"already_current"`
+	UnmappedPoliciesCount   int    `json:"unmapped_policies_count"`
+	// NewPoliciesAddedToInbox counts policy numbers this voucher introduced that the agency had
+	// never seen — neither under a client nor in the inbox — and which are now waiting to be linked.
+	NewPoliciesAddedToInbox int                       `json:"new_policies_added_to_inbox"`
 	FailedToUpdateInDB      int                       `json:"failed_to_update_in_db"`
 	UpdatedPolicies         []CommissionUpdatedPolicy `json:"updated_policies"`
 	FailedPolicies          []FailedSyncPolicy        `json:"failed_policies"`

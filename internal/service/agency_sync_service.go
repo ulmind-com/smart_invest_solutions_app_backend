@@ -4,13 +4,14 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"math"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/ledongthuc/pdf"
+	"github.com/rs/zerolog/log"
 	"github.com/smart-invest-solutions/backend/internal/domain"
 	"github.com/smart-invest-solutions/backend/pkg/email"
 	"github.com/smart-invest-solutions/backend/pkg/utils"
@@ -241,54 +242,21 @@ func (s *agencySyncService) ProcessCommissionReport(ctx context.Context, request
 	header, parsedRecords, _ := parseCommissionReport(rawText)
 
 	result := &domain.CommissionSyncResultDTO{
-		AgentCode:               header.AgentCode,
-		AgentName:               header.AgentName,
-		BranchCode:              header.BranchCode,
-		BatchMonth:              header.BatchMonth,
-		VoucherProcessedOn:      header.VoucherProcessedOn,
-		TotalEntriesInPDF:       len(parsedRecords),
-		UpdatedPolicies:         []domain.CommissionUpdatedPolicy{},
-		FailedPolicies:          []domain.FailedSyncPolicy{},
+		AgentCode:          header.AgentCode,
+		AgentName:          header.AgentName,
+		BranchCode:         header.BranchCode,
+		BatchMonth:         header.BatchMonth,
+		VoucherProcessedOn: header.VoucherProcessedOn,
+		TotalEntriesInPDF:  len(parsedRecords),
+		UpdatedPolicies:    []domain.CommissionUpdatedPolicy{},
+		FailedPolicies:     []domain.FailedSyncPolicy{},
 	}
 
 	if len(parsedRecords) == 0 {
 		return result, nil
 	}
 
-	// Group parsed records by PolicyNo (a single policy can have multiple installments paid in one voucher)
-	type policyGroup struct {
-		policyNo         string
-		clientName       string
-		installmentsPaid int
-		totalPremiumPaid float64
-		latestPaidDue    time.Time
-		latestAdjDate    time.Time
-	}
-
-	groups := make(map[string]*policyGroup)
-	policyOrder := make([]string, 0)
-
-	for _, rec := range parsedRecords {
-		g, exists := groups[rec.PolicyNo]
-		if !exists {
-			g = &policyGroup{
-				policyNo:      rec.PolicyNo,
-				clientName:    rec.PolicyHolderName,
-				latestPaidDue: rec.DueDate,
-				latestAdjDate: rec.AdjDate,
-			}
-			groups[rec.PolicyNo] = g
-			policyOrder = append(policyOrder, rec.PolicyNo)
-		}
-		g.installmentsPaid++
-		g.totalPremiumPaid = utils.RoundCurrency(g.totalPremiumPaid + rec.Premium)
-		if rec.DueDate.After(g.latestPaidDue) {
-			g.latestPaidDue = rec.DueDate
-		}
-		if rec.AdjDate.After(g.latestAdjDate) {
-			g.latestAdjDate = rec.AdjDate
-		}
-	}
+	policyOrder, groups := groupCommissionRecords(parsedRecords)
 
 	result.DistinctPoliciesInPDF = len(groups)
 
@@ -311,23 +279,39 @@ func (s *agencySyncService) ProcessCommissionReport(ctx context.Context, request
 
 	var updates []domain.CommissionPolicyUpdate
 	var candidateUpdatedPolicies []domain.CommissionUpdatedPolicy
+	var newInboxRows []*domain.ImportedPolicy
 
 	for _, policyNo := range policyOrder {
 		g := groups[policyNo]
 		existing, isRegistered := existingMap[policyNo]
 
 		if isRegistered {
-			mode := existing.PremiumDetails.PaymentMode
+			// The next due date is the last paid installment plus one interval, so the interval has
+			// to be known before anything is written to a client's policy. It comes from the policy
+			// itself, else the inbox row the due list filled in, else the voucher's own installment
+			// pattern. If none of the three can say, the policy is reported untouched rather than
+			// advanced on an assumption — a wrong next due date sends a client a reminder for a
+			// premium that is not owed, or hides one that is.
+			mode := normalizeMode(existing.PremiumDetails.PaymentMode)
 			if mode == "" {
-				if ip, ok := inboxMap[policyNo]; ok && ip.Mode != "" {
-					mode = linkedPaymentMode(ip.Mode)
-				} else {
-					mode = domain.PaymentModeQuarterly
+				if ip, ok := inboxMap[policyNo]; ok {
+					mode = normalizeMode(ip.Mode)
 				}
+			}
+			if mode == "" {
+				mode = inferModeFromInstallments(g.PaidDueDates)
+			}
+			if mode == "" {
+				result.FailedPolicies = append(result.FailedPolicies, domain.FailedSyncPolicy{
+					PolicyNo: policyNo,
+					Reason:   "payment mode is not set on this policy and the bill does not show one — set it on the policy, then upload again",
+				})
+				result.FailedToUpdateInDB++
+				continue
 			}
 
 			// Advance from the latest paid installment date by the payment mode
-			candidateNextDue := AdvanceDueDateByMode(g.latestPaidDue, mode)
+			candidateNextDue := AdvanceDueDateByMode(g.LatestPaidDue, mode)
 
 			// Idempotency: only advance if candidateNextDue is strictly newer than the database next_due_date
 			if !existing.PremiumDetails.NextDueDate.IsZero() &&
@@ -337,7 +321,7 @@ func (s *agencySyncService) ProcessCommissionReport(ctx context.Context, request
 			}
 
 			prevDue := existing.PremiumDetails.NextDueDate
-			avgPremium := utils.RoundCurrency(g.totalPremiumPaid / float64(g.installmentsPaid))
+			avgPremium := utils.RoundCurrency(g.TotalPremiumPaid / float64(g.InstallmentsPaid))
 			updates = append(updates, domain.CommissionPolicyUpdate{
 				PolicyNo:       policyNo,
 				NewNextDueDate: candidateNextDue,
@@ -345,21 +329,51 @@ func (s *agencySyncService) ProcessCommissionReport(ctx context.Context, request
 			})
 			candidateUpdatedPolicies = append(candidateUpdatedPolicies, domain.CommissionUpdatedPolicy{
 				PolicyNo:         policyNo,
-				ClientName:       g.clientName,
-				InstallmentsPaid: g.installmentsPaid,
-				TotalPaidAmount:  g.totalPremiumPaid,
+				ClientName:       g.ClientName,
+				InstallmentsPaid: g.InstallmentsPaid,
+				TotalPaidAmount:  g.TotalPremiumPaid,
 				PreviousDueDate:  &prevDue,
 				NewNextDueDate:   candidateNextDue,
 				PaymentMode:      mode,
 			})
 		} else {
-			// Unmapped policy: not registered under a client yet
+			// Unmapped policy: no client of this agency holds it yet.
 			result.UnmappedPoliciesCount++
+
 			if ip, ok := inboxMap[policyNo]; ok {
-				mode := linkedPaymentMode(ip.Mode)
-				candidateNextDue := AdvanceDueDateByMode(g.latestPaidDue, mode)
-				_ = s.importedPolicyRepo.UpdateNextDueDateByPolicyNo(ctx, agencyID, policyNo, candidateNextDue)
+				// Already in the inbox. The only thing this voucher adds is a fresher due date, and
+				// only where the row's mode says what "next" means — a due list carries that column,
+				// a commission bill does not, and advancing by a guessed mode would print a date on
+				// the agent's screen that nothing supports.
+				if normalizeMode(ip.Mode) != "" && !g.LatestPaidDue.IsZero() {
+					candidateNextDue := AdvanceDueDateByMode(g.LatestPaidDue, ip.Mode)
+					_ = s.importedPolicyRepo.UpdateNextDueDateByPolicyNo(ctx, agencyID, policyNo, candidateNextDue)
+				}
+				continue
 			}
+
+			// A policy number the agency has never seen — not under a client, not in the inbox.
+			// It belongs in the inbox so the agent can link it, with exactly what the bill states
+			// and nothing more. Mode, FUP and the next due date come only from installments this
+			// voucher can actually prove; sum assured and PPT appear on no commission bill at all
+			// and stay blank for the agent to fill from the bond.
+			newInboxRows = append(newInboxRows, buildCommissionInboxRow(agencyID, header.AgentCode, g))
+		}
+	}
+
+	// Written before the policy updates so that a failure here cannot be mistaken for one of those,
+	// and reported rather than swallowed: the agent is told how many new policies the bill brought in.
+	if len(newInboxRows) > 0 {
+		inserted, err := s.importedPolicyRepo.InsertNewOnly(ctx, newInboxRows)
+		result.NewPoliciesAddedToInbox = int(inserted)
+		if err != nil {
+			// Partial success is normal here (another upload may have filed the same policy a
+			// moment earlier), so the count stands and the sync carries on to the updates.
+			log.Warn().Err(err).
+				Str("agency_id", agencyID).
+				Int("attempted", len(newInboxRows)).
+				Int64("inserted", inserted).
+				Msg("some new policies from the commission bill could not be added to the inbox")
 		}
 	}
 
@@ -370,8 +384,10 @@ func (s *agencySyncService) ProcessCommissionReport(ctx context.Context, request
 		}
 		result.SuccessfullyUpdatedInDB = int(modifiedCount)
 		if len(failedList) > 0 {
-			result.FailedPolicies = failedList
-			result.FailedToUpdateInDB = len(failedList)
+			// Appended, not assigned: policies skipped earlier for an unknown payment mode are
+			// already in this list and the agent needs to see both kinds together.
+			result.FailedPolicies = append(result.FailedPolicies, failedList...)
+			result.FailedToUpdateInDB += len(failedList)
 		}
 
 		// Keep candidate updated policies that did not fail
@@ -386,7 +402,7 @@ func (s *agencySyncService) ProcessCommissionReport(ctx context.Context, request
 		}
 
 		// If fewer were modified than attempted and not failed, the difference was already current in DB
-		alreadyCurrentDB := len(updates) - result.SuccessfullyUpdatedInDB - result.FailedToUpdateInDB
+		alreadyCurrentDB := len(updates) - result.SuccessfullyUpdatedInDB - len(failedList)
 		if alreadyCurrentDB > 0 {
 			result.AlreadyCurrent += alreadyCurrentDB
 		}
@@ -538,16 +554,45 @@ func (s *agencySyncService) LinkImportedPolicy(ctx context.Context, requesterRol
 		return nil, fmt.Errorf("family member does not belong to the selected client")
 	}
 
+	// Nothing below is invented. An LIC due list has no sum assured column and no premium-paying
+	// term, and a commission voucher has no term at all; whatever the agent has not supplied stays
+	// blank, so the record shows plainly what still needs filling from the policy bond. A figure
+	// estimated from the premium would read on screen exactly like one copied off the bond, and on
+	// a record that decides what a family is owed that is the more dangerous of the two.
+	sumAssured := dto.SumAssured
+	if sumAssured < 0 {
+		sumAssured = 0
+	}
 	term := imported.Term
-	if term < 1 {
-		term = 1
+	if term < 0 {
+		term = 0
+	}
+	ppt := dto.PPT
+	if ppt < 0 {
+		ppt = 0
+	}
+	if ppt > 0 && term > 0 && ppt > term {
+		return nil, fmt.Errorf("premium paying term (%d years) cannot be longer than the policy term (%d years)", ppt, term)
 	}
 
-	// An LIC due list has no sum assured column: if the admin provided one, use it;
-	// otherwise automatically estimate a realistic sum assured from installment premium, mode, and term.
-	sumAssured := dto.SumAssured
-	if sumAssured <= 0 {
-		sumAssured = EstimateLICSumAssured(imported.InstallmentPremium, imported.Mode, term)
+	// A due list prints the mode; a commission voucher does not. What the agent picked wins, then
+	// the row's own mode, and if neither exists the policy is stored without one — marking a
+	// premium paid will then ask for it rather than scheduling a date on a guess.
+	paymentMode := strings.TrimSpace(dto.PaymentMode)
+	if paymentMode == "" {
+		paymentMode = normalizeMode(imported.Mode)
+	}
+
+	// Maturity is the date of commencement plus the term, which is a fact only when both are
+	// known. Otherwise it waits for the agent rather than being counted from a zero date.
+	maturityDate := time.Time{}
+	if dto.MaturityDate != nil {
+		maturityDate = dto.MaturityDate.UTC()
+	} else if !imported.DOC.IsZero() && term > 0 {
+		maturityDate = imported.DOC.AddDate(term, 0, 0)
+	}
+	if !imported.DOC.IsZero() && !maturityDate.IsZero() && !imported.DOC.Before(maturityDate) {
+		return nil, fmt.Errorf("maturity date must be after the date of commencement (%s)", imported.DOC.Format("02 Jan 2006"))
 	}
 
 	planName := strings.TrimSpace(dto.PlanName)
@@ -571,16 +616,14 @@ func (s *agencySyncService) LinkImportedPolicy(ctx context.Context, requesterRol
 			NomineeName:     strings.TrimSpace(dto.NomineeName),
 			SumAssured:      sumAssured,
 			Term:            term,
-			// The due list carries no separate premium-paying term; defaulting PPT to the policy
-			// term covers the common case and the admin can correct it on the policy screen.
-			PPT:          term,
-			DOC:          imported.DOC,
-			MaturityDate: imported.DOC.AddDate(term, 0, 0),
+			PPT:             ppt,
+			DOC:             imported.DOC,
+			MaturityDate:    maturityDate,
 		},
 		PremiumDetails: domain.PremiumDetails{
 			InstallmentPremium: imported.InstallmentPremium,
 			NextDueDate:        imported.NextDueDate,
-			PaymentMode:        linkedPaymentMode(imported.Mode),
+			PaymentMode:        paymentMode,
 		},
 		IsMapped:  true,
 		ManagedBy: domain.ManagedByAgency,
@@ -913,52 +956,172 @@ func linkedPaymentMode(mode string) string {
 	return domain.PaymentModeYearly
 }
 
-// EstimateLICSumAssured calculates a realistic estimated basic sum assured from installment premium,
-// payment mode, and policy term. LIC due lists carry no sum assured column, so this provides a
-// smart, actuarially-grounded default (minimum 10x annualized premium per IRDAI, typical term multiple,
-// rounded to clean standard insurance denominations of 25k/50k) when an admin hasn't entered one.
-func EstimateLICSumAssured(installmentPremium float64, mode string, term int) float64 {
-	if installmentPremium <= 0 {
-		return 0
-	}
-	multiplier := 1.0
-	switch normalizeMode(mode) {
-	case domain.PaymentModeHalfYearly:
-		multiplier = 2.0
-	case domain.PaymentModeQuarterly:
-		multiplier = 4.0
-	case domain.PaymentModeMonthly:
-		multiplier = 12.0
-	default:
-		multiplier = 1.0
-	}
-	annualPremium := installmentPremium * multiplier
-
-	multiplierTerm := float64(term)
-	if multiplierTerm < 10 {
-		multiplierTerm = 10 // Minimum 10x annual premium per IRDAI guidelines
-	} else if multiplierTerm > 30 {
-		multiplierTerm = 30
-	}
-
-	raw := annualPremium * multiplierTerm
-	if raw <= 0 {
-		return 0
-	}
-
-	step := 25000.0
-	if raw >= 500000.0 {
-		step = 50000.0
-	}
-	rounded := math.Round(raw/step) * step
-	if rounded < 50000.0 {
-		rounded = 50000.0
-	}
-	return rounded
-}
-
 // AdvanceDueDateByMode advances a paid due date forward by the policy's payment mode.
 // Handles leap years and variable month lengths safely without overflowing to subsequent months.
+// commissionPolicySummary is everything one voucher says about a single policy number, gathered
+// from however many installment lines it took to say it.
+type commissionPolicySummary struct {
+	PolicyNo         string
+	ClientName       string
+	InstallmentsPaid int
+	TotalPremiumPaid float64
+	TotalCommission  float64
+	LatestPaidDue    time.Time
+	LatestAdjDate    time.Time
+	// PlanCode, Term and RiskDate are what the bill states about the policy itself, kept so a
+	// policy number nobody has seen before can still be filed with something real on it.
+	PlanCode string
+	Term     int
+	RiskDate time.Time
+	// PaidDueDates are the installment dates on this voucher. Two or more of them reveal the
+	// payment mode, which the bill never prints — see inferModeFromInstallments.
+	PaidDueDates []time.Time
+}
+
+// groupCommissionRecords folds a voucher's installment lines into one summary per policy number,
+// keeping the order the policies first appeared in so the agent's report reads like the document.
+//
+// A single policy can be paid for several times in one voucher — arrears, or simply a quarterly
+// policy catching up — so the premiums and commissions add up while the dates take the latest. A
+// field blank on the first line of a policy is filled from any later line that carries it, because
+// the columns describe each installment, not the policy.
+func groupCommissionRecords(records []domain.CommissionParsedRecord) ([]string, map[string]*commissionPolicySummary) {
+	groups := make(map[string]*commissionPolicySummary, len(records))
+	order := make([]string, 0, len(records))
+
+	for _, rec := range records {
+		g, exists := groups[rec.PolicyNo]
+		if !exists {
+			g = &commissionPolicySummary{
+				PolicyNo:      rec.PolicyNo,
+				ClientName:    rec.PolicyHolderName,
+				LatestPaidDue: rec.DueDate,
+				LatestAdjDate: rec.AdjDate,
+				PlanCode:      rec.PlanCode,
+				Term:          rec.Term,
+				RiskDate:      rec.RiskDate,
+			}
+			groups[rec.PolicyNo] = g
+			order = append(order, rec.PolicyNo)
+		}
+
+		if g.ClientName == "" {
+			g.ClientName = rec.PolicyHolderName
+		}
+		if g.PlanCode == "" {
+			g.PlanCode = rec.PlanCode
+		}
+		if g.Term == 0 {
+			g.Term = rec.Term
+		}
+		if g.RiskDate.IsZero() {
+			g.RiskDate = rec.RiskDate
+		}
+		if !rec.DueDate.IsZero() {
+			g.PaidDueDates = append(g.PaidDueDates, rec.DueDate)
+		}
+
+		g.InstallmentsPaid++
+		g.TotalPremiumPaid = utils.RoundCurrency(g.TotalPremiumPaid + rec.Premium)
+		g.TotalCommission = utils.RoundCurrency(g.TotalCommission + rec.Commission)
+		if rec.DueDate.After(g.LatestPaidDue) {
+			g.LatestPaidDue = rec.DueDate
+		}
+		if rec.AdjDate.After(g.LatestAdjDate) {
+			g.LatestAdjDate = rec.AdjDate
+		}
+	}
+
+	return order, groups
+}
+
+// buildCommissionInboxRow turns a voucher summary into an inbox row for a policy number this agency
+// has never seen, carrying what the bill states and nothing else.
+//
+// A commission voucher has no Mode, no sum assured and no premium-paying term, so those stay blank
+// for the agent to fill from the policy bond. The next due date exists only where the mode could be
+// read off the installments themselves: without it, "next" is unknowable, and an empty date the
+// agent can see is better than a plausible one nothing supports.
+func buildCommissionInboxRow(agencyID, agentCode string, g *commissionPolicySummary) *domain.ImportedPolicy {
+	mode := inferModeFromInstallments(g.PaidDueDates)
+
+	nextDue := time.Time{}
+	fup := ""
+	if mode != "" && !g.LatestPaidDue.IsZero() {
+		nextDue = AdvanceDueDateByMode(g.LatestPaidDue, mode)
+		fup = nextDue.Format("01/2006")
+	}
+
+	avgPremium := 0.0
+	if g.InstallmentsPaid > 0 {
+		avgPremium = utils.RoundCurrency(g.TotalPremiumPaid / float64(g.InstallmentsPaid))
+	}
+
+	return &domain.ImportedPolicy{
+		AgencyID:            agencyID,
+		PolicyNo:            g.PolicyNo,
+		AssuredName:         g.ClientName,
+		DOC:                 g.RiskDate,
+		PlanCode:            g.PlanCode,
+		Term:                g.Term,
+		Mode:                mode,
+		FUP:                 fup,
+		InstallmentPremium:  avgPremium,
+		TotalPremium:        g.TotalPremiumPaid,
+		EstimatedCommission: g.TotalCommission,
+		NextDueDate:         nextDue,
+		AgentCode:           agentCode,
+		Source:              domain.ImportedPolicySourceCommission,
+	}
+}
+
+// inferModeFromInstallments reads the payment mode off the voucher instead of guessing it.
+//
+// A commission bill has no Mode column, but it does list every installment it paid for. When a
+// policy appears more than once, the gap between consecutive installment dates *is* the mode: three
+// months apart is quarterly, six is half-yearly. That is a reading of the document, not an estimate.
+//
+// With a single installment there is nothing to read, and with uneven gaps (a policy catching up on
+// arrears) nothing can be concluded safely, so both return "" and the mode is left blank. A wrong
+// mode would put a wrong next due date on a client's policy and send them a reminder on the wrong
+// month, which is worse than showing the agent a field that plainly needs filling.
+func inferModeFromInstallments(dueDates []time.Time) string {
+	if len(dueDates) < 2 {
+		return ""
+	}
+
+	sorted := append([]time.Time(nil), dueDates...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Before(sorted[j]) })
+
+	gap := -1
+	for i := 1; i < len(sorted); i++ {
+		months := (sorted[i].Year()-sorted[i-1].Year())*12 + int(sorted[i].Month()) - int(sorted[i-1].Month())
+		if months == 0 {
+			// The same installment twice over; it says nothing about the interval either way.
+			continue
+		}
+		if gap == -1 {
+			gap = months
+			continue
+		}
+		if months != gap {
+			return ""
+		}
+	}
+
+	switch gap {
+	case 1:
+		return domain.PaymentModeMonthly
+	case 3:
+		return domain.PaymentModeQuarterly
+	case 6:
+		return domain.PaymentModeHalfYearly
+	case 12:
+		return domain.PaymentModeYearly
+	}
+	return ""
+}
+
 func AdvanceDueDateByMode(baseDate time.Time, mode string) time.Time {
 	months := 3 // default quarterly
 	switch normalizeMode(mode) {

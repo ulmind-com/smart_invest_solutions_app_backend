@@ -17,6 +17,13 @@ const (
 	ImportedPolicyStatusAll       = "all"
 )
 
+// Where an inbox row was read from. An empty Source means a due list, since every row written
+// before the field existed came from one.
+const (
+	ImportedPolicySourceDueList    = "due_list"
+	ImportedPolicySourceCommission = "commission_bill"
+)
+
 // ImportedPolicy is one row of an LIC Premium Due List PDF, stored durably so the agency's whole
 // book of business lives in the app — not just the policies that happen to have a client account
 // already. Rows whose policy number has no matching life_insurances record are "unclaimed": they
@@ -50,8 +57,14 @@ type ImportedPolicy struct {
 	NextDueDate         time.Time `bson:"next_due_date" json:"next_due_date"`
 	// AgentCode and DueMonth come from the PDF header — useful when an agency works more than one
 	// LIC agent code, and for telling at a glance how fresh a row is.
-	AgentCode    string    `bson:"agent_code,omitempty" json:"agent_code,omitempty"`
-	DueMonth     string    `bson:"due_month,omitempty" json:"due_month,omitempty"`
+	AgentCode string `bson:"agent_code,omitempty" json:"agent_code,omitempty"`
+	DueMonth  string `bson:"due_month,omitempty" json:"due_month,omitempty"`
+	// Source says which PDF the row came from: ImportedPolicySourceDueList or
+	// ImportedPolicySourceCommission. It matters because a commission voucher has no Mode, Term or
+	// FUP column, so those sit blank on a commission-sourced row and the screen has to say why
+	// rather than leave the agent wondering what went missing. Rows written before this field
+	// existed came from a due list, which is what an empty value reads as.
+	Source       string    `bson:"source,omitempty" json:"source,omitempty"`
 	FirstSeenAt  time.Time `bson:"first_seen_at" json:"first_seen_at"`
 	LastSyncedAt time.Time `bson:"last_synced_at" json:"last_synced_at"`
 	CreatedAt    time.Time `bson:"created_at" json:"created_at"`
@@ -71,15 +84,30 @@ type ImportedPolicyView struct {
 }
 
 // LinkImportedPolicyDTO is the payload for attaching an unclaimed imported policy to a real client
-// account. SumAssured is optional — when omitted or <= 0, the system automatically estimates
-// a standard LIC sum assured from the premium, payment mode and term.
+// account.
+//
+// Every field here is something the PDF does not carry, and every one of them may be left out. What
+// is left out stays blank on the policy — nothing is estimated or inferred. A sum assured guessed
+// from the premium reads on screen exactly like one copied off the bond, and on a record that
+// decides what a family is owed, a plausible number nobody entered is worse than an empty field the
+// agent can see needs filling.
 type LinkImportedPolicyDTO struct {
 	UserID         string  `json:"user_id" binding:"required" example:"64f1a2b3c4d5e6f7a8b9c0d1"`
 	FamilyMemberID string  `json:"family_member_id" binding:"required"`
-	SumAssured     float64 `json:"sum_assured"`
+	SumAssured     float64 `json:"sum_assured" binding:"omitempty,gte=0"`
 	NomineeName    string  `json:"nominee_name,omitempty"`
 	// PlanName is free text (e.g. "Jeevan Labh"); the PDF only carries the numeric plan code.
 	PlanName string `json:"plan_name,omitempty"`
+	// PPT (premium paying term, years) and MaturityDate appear on no LIC due list or commission
+	// voucher. Supplied here they are stored as given; omitted, PPT stays 0 and maturity is derived
+	// only when the DOC and term are both actually known.
+	PPT          int        `json:"ppt" binding:"omitempty,gte=0"`
+	MaturityDate *time.Time `json:"maturity_date,omitempty"`
+	// PaymentMode matters for rows a commission voucher introduced, which carry no Mode column at
+	// all. Left out, the imported row's own mode is used, and if that is blank too the policy is
+	// stored without one rather than with a plausible guess — marking a premium paid then asks for
+	// the mode instead of silently scheduling the wrong date.
+	PaymentMode string `json:"payment_mode,omitempty" binding:"omitempty,oneof=Yearly Half-Yearly Quarterly Monthly"`
 }
 
 // ImportedPolicyRepository defines database operations for the imported-policy inbox.
@@ -87,6 +115,11 @@ type ImportedPolicyRepository interface {
 	// BulkUpsertFromSync writes one row per policy number for the given agency, refreshing the
 	// PDF-sourced fields of rows already present. Returns how many rows were newly created.
 	BulkUpsertFromSync(ctx context.Context, records []*ImportedPolicy) (insertedCount int64, err error)
+	// InsertNewOnly adds rows for policy numbers this agency has never seen and touches nothing
+	// else. A commission voucher knows less than a due list — no Mode, no Term, no FUP — so letting
+	// it update an existing row would quietly blank fields the due list had filled in correctly.
+	// Returns how many rows were actually created.
+	InsertNewOnly(ctx context.Context, records []*ImportedPolicy) (insertedCount int64, err error)
 	// FindAll returns the agency's inbox, filtered by derived link status ("unclaimed"/"linked"/
 	// "all") and an optional case-insensitive search across policy number and assured name.
 	FindAll(ctx context.Context, agencyID, status, search string, page, limit int64) ([]*ImportedPolicyView, int64, error)

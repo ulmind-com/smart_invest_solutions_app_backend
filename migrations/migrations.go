@@ -304,6 +304,11 @@ func GetMigrations(cfg *config.Config) []Migration {
 			Description: "Index the advisor/admin application queue, one open application per email",
 			Up:          indexAdminAccessRequests,
 		},
+		{
+			Version:     15,
+			Description: "Index the policy inbox by agency and policy number",
+			Up:          indexImportedPolicies,
+		},
 	}
 }
 
@@ -566,4 +571,77 @@ func Run(ctx context.Context, db *mongo.Database, cfg *config.Config) error {
 
 	log.Info().Msg("All migrations completed")
 	return nil
+}
+
+// indexImportedPolicies indexes the policy inbox on (agency_id, policy_no), which is the identity
+// of a row and the lookup behind every inbox read, every due-list upsert and every commission sync.
+//
+// It prefers a unique index, because two rows for one policy number in one agency is a corrupt
+// inbox: the agent would see the policy twice and could link each copy to a different client. But
+// this runs at boot against a live database, and a failed migration stops the server — so a
+// collection that already holds duplicates gets a plain index and a loud warning instead of a
+// refusal to start. The same reasoning covers any other error here: the index is an optimisation
+// and a safeguard, never a reason to take the platform down.
+func indexImportedPolicies(ctx context.Context, db *mongo.Database) error {
+	collection := db.Collection("imported_policies")
+	keys := bson.D{{Key: "agency_id", Value: 1}, {Key: "policy_no", Value: 1}}
+
+	duplicates, err := countDuplicateInboxRows(ctx, collection)
+	if err != nil {
+		log.Warn().Err(err).Msg("could not check the policy inbox for duplicates — creating a plain index")
+		duplicates = 1
+	}
+
+	if duplicates == 0 {
+		_, err := collection.Indexes().CreateOne(ctx, mongo.IndexModel{
+			Keys:    keys,
+			Options: options.Index().SetName("agency_policy_no_unique").SetUnique(true),
+		})
+		if err == nil {
+			log.Info().Msg("policy inbox indexed uniquely on (agency_id, policy_no)")
+			return nil
+		}
+		log.Warn().Err(err).Msg("could not create the unique policy-inbox index — falling back to a plain one")
+	} else {
+		log.Warn().
+			Int64("duplicate_policy_numbers", duplicates).
+			Msg("policy inbox already holds duplicate policy numbers — creating a plain index; " +
+				"merge or delete the duplicates, then redeploy to make it unique")
+	}
+
+	if _, err := collection.Indexes().CreateOne(ctx, mongo.IndexModel{
+		Keys:    keys,
+		Options: options.Index().SetName("agency_policy_no"),
+	}); err != nil {
+		// Nothing here is worth refusing to boot over: the inbox works without the index.
+		log.Warn().Err(err).Msg("could not index the policy inbox")
+	}
+	return nil
+}
+
+// countDuplicateInboxRows reports how many (agency_id, policy_no) pairs appear more than once.
+func countDuplicateInboxRows(ctx context.Context, collection *mongo.Collection) (int64, error) {
+	cursor, err := collection.Aggregate(ctx, mongo.Pipeline{
+		{{Key: "$group", Value: bson.M{
+			"_id": bson.M{"agency_id": "$agency_id", "policy_no": "$policy_no"},
+			"n":   bson.M{"$sum": 1},
+		}}},
+		{{Key: "$match", Value: bson.M{"n": bson.M{"$gt": 1}}}},
+		{{Key: "$count", Value: "duplicates"}},
+	})
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = cursor.Close(ctx) }()
+
+	var rows []struct {
+		Duplicates int64 `bson:"duplicates"`
+	}
+	if err := cursor.All(ctx, &rows); err != nil {
+		return 0, err
+	}
+	if len(rows) == 0 {
+		return 0, nil
+	}
+	return rows[0].Duplicates, nil
 }
