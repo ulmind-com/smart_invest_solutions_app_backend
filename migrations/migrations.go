@@ -309,6 +309,11 @@ func GetMigrations(cfg *config.Config) []Migration {
 			Description: "Index the policy inbox by agency and policy number",
 			Up:          indexImportedPolicies,
 		},
+		{
+			Version:     16,
+			Description: "Drop the redundant second index on the policy inbox",
+			Up:          dropRedundantInboxIndex,
+		},
 	}
 }
 
@@ -586,6 +591,20 @@ func indexImportedPolicies(ctx context.Context, db *mongo.Database) error {
 	collection := db.Collection("imported_policies")
 	keys := bson.D{{Key: "agency_id", Value: 1}, {Key: "policy_no", Value: 1}}
 
+	// The repository creates this index itself when it opens the collection, so on an existing
+	// deployment the work is already done. Creating a second index over the same keys under another
+	// name buys nothing and costs a write on every insert, so the check comes first.
+	if name, unique, err := findInboxKeyIndex(ctx, collection); err != nil {
+		log.Warn().Err(err).Msg("could not list the policy inbox's indexes — attempting to create one")
+	} else if name != "" && unique {
+		log.Info().Str("index", name).Msg("policy inbox is already indexed uniquely on (agency_id, policy_no)")
+		return nil
+	} else if name != "" {
+		log.Warn().Str("index", name).
+			Msg("policy inbox has a non-unique index on (agency_id, policy_no) — duplicates are not prevented")
+		return nil
+	}
+
 	duplicates, err := countDuplicateInboxRows(ctx, collection)
 	if err != nil {
 		log.Warn().Err(err).Msg("could not check the policy inbox for duplicates — creating a plain index")
@@ -615,6 +634,93 @@ func indexImportedPolicies(ctx context.Context, db *mongo.Database) error {
 	}); err != nil {
 		// Nothing here is worth refusing to boot over: the inbox works without the index.
 		log.Warn().Err(err).Msg("could not index the policy inbox")
+	}
+	return nil
+}
+
+// findInboxKeyIndex looks for an index already covering (agency_id, policy_no), returning its name
+// and whether it is unique. An empty name means the collection has none.
+func findInboxKeyIndex(ctx context.Context, collection *mongo.Collection) (string, bool, error) {
+	cursor, err := collection.Indexes().List(ctx)
+	if err != nil {
+		return "", false, err
+	}
+	defer func() { _ = cursor.Close(ctx) }()
+
+	var specs []struct {
+		Name   string `bson:"name"`
+		Key    bson.D `bson:"key"`
+		Unique bool   `bson:"unique"`
+	}
+	if err := cursor.All(ctx, &specs); err != nil {
+		return "", false, err
+	}
+
+	for _, spec := range specs {
+		if len(spec.Key) != 2 {
+			continue
+		}
+		if spec.Key[0].Key == "agency_id" && spec.Key[1].Key == "policy_no" {
+			return spec.Name, spec.Unique, nil
+		}
+	}
+	return "", false, nil
+}
+
+// dropRedundantInboxIndex removes the second index over (agency_id, policy_no).
+//
+// Migration 15 added one without checking what the repository had already created at startup, so a
+// deployment that ran it carries two indexes over the same two fields. The unique one enforces the
+// constraint; the other only adds a write to every insert and a copy on disk. Dropping it changes
+// no behaviour, and like every other index step here it declines to stop the server: the duplicate
+// is waste, not a fault.
+func dropRedundantInboxIndex(ctx context.Context, db *mongo.Database) error {
+	collection := db.Collection("imported_policies")
+
+	cursor, err := collection.Indexes().List(ctx)
+	if err != nil {
+		log.Warn().Err(err).Msg("could not list the policy inbox's indexes — leaving them as they are")
+		return nil
+	}
+	defer func() { _ = cursor.Close(ctx) }()
+
+	var specs []struct {
+		Name   string `bson:"name"`
+		Key    bson.D `bson:"key"`
+		Unique bool   `bson:"unique"`
+	}
+	if err := cursor.All(ctx, &specs); err != nil {
+		log.Warn().Err(err).Msg("could not read the policy inbox's indexes — leaving them as they are")
+		return nil
+	}
+
+	// Only consider the two names this codebase has ever created for these keys, so an index an
+	// operator added by hand is never dropped from under them.
+	redundant := map[string]bool{"agency_policy_no": true, "agency_policy_no_unique": true}
+
+	keepsTheConstraint := false
+	for _, spec := range specs {
+		if len(spec.Key) == 2 && spec.Key[0].Key == "agency_id" && spec.Key[1].Key == "policy_no" &&
+			spec.Unique && !redundant[spec.Name] {
+			keepsTheConstraint = true
+			break
+		}
+	}
+	if !keepsTheConstraint {
+		// Nothing else is enforcing one row per policy number, so the migration's own index is the
+		// only thing standing between the inbox and duplicate rows. It stays.
+		return nil
+	}
+
+	for _, spec := range specs {
+		if !redundant[spec.Name] {
+			continue
+		}
+		if err := collection.Indexes().DropOne(ctx, spec.Name); err != nil {
+			log.Warn().Err(err).Str("index", spec.Name).Msg("could not drop the redundant policy-inbox index")
+			continue
+		}
+		log.Info().Str("index", spec.Name).Msg("dropped the redundant policy-inbox index")
 	}
 	return nil
 }
