@@ -595,6 +595,15 @@ func (s *agencySyncService) LinkImportedPolicy(ctx context.Context, requesterRol
 		return nil, fmt.Errorf("maturity date must be after the date of commencement (%s)", imported.DOC.Format("02 Jan 2006"))
 	}
 
+	// A commission bill records the installment it paid for but not when the next one falls, since
+	// that needs the mode it does not print. With the mode now in hand the date is arithmetic on a
+	// figure read off the bill — the same step the sync performs on a policy already on file — so
+	// the agent does not have to work out and type a date the system can already account for.
+	nextDueDate := imported.NextDueDate
+	if nextDueDate.IsZero() && paymentMode != "" && !imported.LastPaidDueDate.IsZero() {
+		nextDueDate = AdvanceDueDateByMode(imported.LastPaidDueDate, paymentMode)
+	}
+
 	planName := strings.TrimSpace(dto.PlanName)
 	if planName == "" && imported.PlanCode != "" {
 		planName = fmt.Sprintf("LIC Plan %s", imported.PlanCode)
@@ -622,7 +631,7 @@ func (s *agencySyncService) LinkImportedPolicy(ctx context.Context, requesterRol
 		},
 		PremiumDetails: domain.PremiumDetails{
 			InstallmentPremium: imported.InstallmentPremium,
-			NextDueDate:        imported.NextDueDate,
+			NextDueDate:        nextDueDate,
 			PaymentMode:        paymentMode,
 		},
 		IsMapped:  true,
@@ -1070,6 +1079,7 @@ func buildCommissionInboxRow(agencyID, agentCode string, g *commissionPolicySumm
 		TotalPremium:        g.TotalPremiumPaid,
 		EstimatedCommission: g.TotalCommission,
 		NextDueDate:         nextDue,
+		LastPaidDueDate:     g.LatestPaidDue,
 		AgentCode:           agentCode,
 		Source:              domain.ImportedPolicySourceCommission,
 	}

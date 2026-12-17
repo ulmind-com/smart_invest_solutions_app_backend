@@ -127,6 +127,7 @@ func (r *importedPolicyRepository) InsertNewOnly(ctx context.Context, records []
 				"total_premium":        rec.TotalPremium,
 				"estimated_commission": rec.EstimatedCommission,
 				"next_due_date":        rec.NextDueDate,
+				"last_paid_due_date":   rec.LastPaidDueDate,
 				"agent_code":           rec.AgentCode,
 				"due_month":            rec.DueMonth,
 				"source":               rec.Source,

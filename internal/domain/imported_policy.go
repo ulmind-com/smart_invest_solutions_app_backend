@@ -55,6 +55,12 @@ type ImportedPolicy struct {
 	TotalPremium        float64   `bson:"total_premium" json:"total_premium"`
 	EstimatedCommission float64   `bson:"estimated_commission" json:"estimated_commission"`
 	NextDueDate         time.Time `bson:"next_due_date" json:"next_due_date"`
+	// LastPaidDueDate is the due date of the latest installment a commission bill actually paid
+	// for. It is the one date such a bill always carries, and the only thing needed besides the
+	// payment mode to work out when the next premium falls — so it is kept rather than discarded,
+	// letting a row whose mode the bill could not show be scheduled the moment an agent supplies
+	// one. Zero on rows that came from a due list, which prints the next due date outright.
+	LastPaidDueDate time.Time `bson:"last_paid_due_date,omitempty" json:"last_paid_due_date,omitempty"`
 	// AgentCode and DueMonth come from the PDF header — useful when an agency works more than one
 	// LIC agent code, and for telling at a glance how fresh a row is.
 	AgentCode string `bson:"agent_code,omitempty" json:"agent_code,omitempty"`

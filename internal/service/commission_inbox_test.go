@@ -455,3 +455,75 @@ func TestABlankTermDoesNotMakeEveryPPTInvalid(t *testing.T) {
 		t.Error("a 15-year PPT on a 10-year term should still be refused")
 	}
 }
+
+// A commission bill that could not show the mode still showed which installment it paid for. Once
+// the agent names the mode at link time, that date is enough to schedule the next premium — so the
+// client gets a due date instead of the agent having to work one out by hand.
+func TestLinkSchedulesNextDueFromTheBillsPaidDate(t *testing.T) {
+	fx := newPolicyLinkFixture(t)
+	fx.billRow.LastPaidDueDate = day(2026, 10, 3)
+
+	created, err := fx.link(t, fx.billRow, &domain.LinkImportedPolicyDTO{PaymentMode: "Yearly"})
+	if err != nil {
+		t.Fatalf("link: %v", err)
+	}
+
+	want := day(2027, 10, 3)
+	if got := created.PremiumDetails.NextDueDate; !got.Equal(want) {
+		t.Errorf("next due date = %s, want %s", got.Format("02 Jan 2006"), want.Format("02 Jan 2006"))
+	}
+	if created.PremiumDetails.PaymentMode != "Yearly" {
+		t.Errorf("payment mode = %q, want Yearly", created.PremiumDetails.PaymentMode)
+	}
+}
+
+// Without a mode there is nothing to count from, so the date stays blank rather than being invented
+// from the paid installment alone.
+func TestLinkLeavesNextDueBlankWithoutAMode(t *testing.T) {
+	fx := newPolicyLinkFixture(t)
+	fx.billRow.LastPaidDueDate = day(2026, 10, 3)
+
+	created, err := fx.link(t, fx.billRow, &domain.LinkImportedPolicyDTO{})
+	if err != nil {
+		t.Fatalf("link: %v", err)
+	}
+	if !created.PremiumDetails.NextDueDate.IsZero() {
+		t.Errorf("next due date = %s, want blank", created.PremiumDetails.NextDueDate)
+	}
+	if created.PremiumDetails.PaymentMode != "" {
+		t.Errorf("payment mode = %q, want blank", created.PremiumDetails.PaymentMode)
+	}
+}
+
+// A due list prints the next due date outright; the paid-date fallback must not move it.
+func TestLinkKeepsADueListsOwnNextDueDate(t *testing.T) {
+	fx := newPolicyLinkFixture(t)
+	fx.dueRow.LastPaidDueDate = day(2020, 1, 1) // nonsense, and must be ignored
+
+	created, err := fx.link(t, fx.dueRow, &domain.LinkImportedPolicyDTO{})
+	if err != nil {
+		t.Fatalf("link: %v", err)
+	}
+	if want := day(2026, 6, 28); !created.PremiumDetails.NextDueDate.Equal(want) {
+		t.Errorf("next due date = %s, want %s", created.PremiumDetails.NextDueDate, want)
+	}
+}
+
+// The bill's paid date has to survive the write, or the mode the agent supplies later has nothing
+// to count from.
+func TestCommissionInboxRowKeepsThePaidDueDate(t *testing.T) {
+	row := buildCommissionInboxRow("ADM-1", "LIC001", &commissionPolicySummary{
+		PolicyNo:         "550602201",
+		ClientName:       "SOMNATH GHOSH",
+		PaidDueDates:     []time.Time{day(2026, 10, 3)},
+		LatestPaidDue:    day(2026, 10, 3),
+		InstallmentsPaid: 1,
+		TotalPremiumPaid: 10000,
+	})
+	if !row.LastPaidDueDate.Equal(day(2026, 10, 3)) {
+		t.Errorf("last paid due date = %s, want 03 Oct 2026", row.LastPaidDueDate)
+	}
+	if row.Mode != "" || !row.NextDueDate.IsZero() {
+		t.Errorf("a single installment should leave mode and next due blank, got %q / %s", row.Mode, row.NextDueDate)
+	}
+}
